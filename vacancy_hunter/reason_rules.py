@@ -9,13 +9,14 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from vacancy_hunter.filter_and_score import experience_years
+from vacancy_hunter.filter_and_score import experience_years, full_remote
 
 HEAD_CHARS = 300
 SNIPPET_CHARS = 40
 
 # Формулировки офиса и гибрида. Принятая фраза отсеивает вакансию, только если в тексте
-# нет признака удалённой работы: «офис или удалённо» подходит, «только офис» — нет.
+# нет варианта полностью удалённой работы: «офис или удалённо» подходит,
+# «гибрид, удалённо по пятницам» и «только офис» — нет.
 # Порядок — от конкретной фразы к общей: в предложение попадает первая найденная.
 OFFICE_PHRASES: dict[str, str] = {
     "гибрид": r"гибрид\w*|hybrid\w*",
@@ -31,13 +32,6 @@ OFFICE_PHRASES: dict[str, str] = {
     "релокация": r"релокац\w*|relocation",
 }
 
-# Признаки удалённой работы (текст уже с «е» вместо «ё»).
-_REMOTE_MARKER = re.compile(
-    r"(?<!\w)(?:удален\w*|remote\w*|work(?:ing)?\s+from\s+home|wfh|дистанционн\w*)",
-    re.I,
-)
-# «не удалённо», «без удалёнки», «частично удалённо», «no remote» — это не удалённая работа.
-_REMOTE_NEGATION = re.compile(r"(?:^|\W)(?:не|без|нет|частично|no|not|non|partially|partly)[\s-]+$", re.I)
 
 # Признаки статьи, подборки или поста не от работодателя; ищутся в заголовке и начале текста.
 NOT_VACANCY_PHRASES: dict[str, str] = {
@@ -136,12 +130,8 @@ def phrase_hits(text: str, dictionary: dict[str, str]) -> dict[str, str]:
 
 
 def has_remote(text: str) -> bool:
-    """True if the text offers remote work anywhere; negated mentions do not count."""
-    normalized = normalize(text)
-    for match in _REMOTE_MARKER.finditer(normalized):
-        if not _REMOTE_NEGATION.search(normalized[max(0, match.start() - 20) : match.start()]):
-            return True
-    return False
+    """True if fully remote work is offered (same rule as the base location filter)."""
+    return full_remote(text)
 
 
 def office_only_hits(text: str) -> dict[str, str]:

@@ -91,10 +91,12 @@ from vacancy_hunter.restart_requests import BUTTONS as RESTART_BUTTONS
 from vacancy_hunter.restart_requests import (
     MENU_TEXT as RESTART_MENU_TEXT,
     RESTART_PREFIX,
+    STATUS_CODE,
     clear_notice,
     notice_text,
     read_notice,
     request_restart,
+    status_text,
 )
 from vacancy_hunter.health import build_health_report
 from vacancy_hunter.letter import compose_letter
@@ -168,7 +170,7 @@ COMMANDS = (
     BotCommand(command="letter", description="Сопроводительное письмо к вакансии"),
     BotCommand(command="help", description="Справка по командам"),
     BotCommand(command="health", description="Самодиагностика системы"),
-    BotCommand(command="restart", description="Перезапустить бота вакансий, заказов или оба"),
+    BotCommand(command="restart", description="Перезапуск и статус ботов вакансий и заказов"),
     BotCommand(command="stats", description="Статистика поиска"),
     BotCommand(command="add_channel", description="Добавить канал поиска"),
     BotCommand(command="remove_channel", description="Удалить канал из поиска"),
@@ -201,7 +203,7 @@ HELP_TEXT = (
     "/letter — список вакансий последнего дайджеста; /letter номер или ссылка — письмо\n"
     "/help — эта справка\n"
     "/health — самодиагностика системы\n"
-    "/restart — кнопки перезапуска бота вакансий, бота заказов или обоих (выполняет сторож)\n"
+    "/restart — кнопки перезапуска бота вакансий, бота заказов или обоих (выполняет сторож) и «Статус» обоих ботов\n"
     "/stats — статистика поиска по базе\n"
     "/add_channel имя [имя ...] — добавить один или несколько каналов через пробел\n"
     "/remove_channel имя — удалить канал из поиска\n"
@@ -761,7 +763,10 @@ def restart_reply(payload: str, *, owner: bool, data_dir: Path | None = None) ->
     """Answer for a rst: button; only the owner's tap writes a request for the watchdog."""
     if not owner:
         return "Доступно только владельцу."
-    return request_restart(data_dir or default_db_path().parent, payload, via="vacancy")
+    folder = data_dir or default_db_path().parent
+    if payload == STATUS_CODE:
+        return status_text(folder, "vacancy")
+    return request_restart(folder, payload, via="vacancy")
 
 
 @dispatcher.message(Command("restart"))
@@ -776,6 +781,10 @@ async def restart_card(query: CallbackQuery) -> None:
     owner = _is_owner_query(query)
     payload = (query.data or "")[len(RESTART_PREFIX) :]
     text = await asyncio.to_thread(restart_reply, payload, owner=owner)
+    if owner and payload == STATUS_CODE and query.message is not None:
+        await query.answer()
+        await query.message.answer(text)
+        return
     if owner:
         logger.info("Запрос перезапуска из Telegram: %s", payload)
     await query.answer(text[:200], show_alert=not owner)

@@ -20,11 +20,13 @@ def _requests(data_dir: Path) -> list[dict]:
     return [json.loads(path.read_text(encoding="utf-8")) for path in (data_dir / REQUESTS_DIR).glob("*.json")]
 
 
-def test_restart_menu_has_three_buttons():
+def test_restart_menu_has_restart_and_status_buttons():
     rows = [[button.text for button in row] for row in restart_keyboard().inline_keyboard]
-    assert rows == [["🔄 Перезапустить бота вакансий"], ["🔄 Перезапустить бота заказов"], ["🔄 Перезапустить оба"]]
+    assert rows == [
+        ["🔄 Перезапустить бота вакансий"], ["🔄 Перезапустить бота заказов"], ["🔄 Перезапустить оба"], ["📟 Статус"],
+    ]
     data = [row[0].callback_data for row in restart_keyboard().inline_keyboard]
-    assert data == ["rst:v", "rst:o", "rst:b"]
+    assert data == ["rst:v", "rst:o", "rst:b", "rst:s"]
     assert "restart" in {command.command for command in COMMANDS}
 
 

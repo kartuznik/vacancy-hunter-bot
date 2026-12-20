@@ -13,6 +13,7 @@ from config import (
     BLACKLIST_SOFT,
     CORE_PYTHON,
     EXCLUDED_GRADES,
+    LOCATION_STEMS,
     ML_TERMS,
     PENALTY_SENIOR,
     PYTHON_COMPANION_TERMS,
@@ -43,6 +44,33 @@ _REMOTE = re.compile(
     r"work(?:ing)?\s+from\s+home|wfh)(?![\w])",
     re.IGNORECASE,
 )
+# «без удалёнки», «не удалённо», «no remote» — удалённой работы нет;
+# «частично удалённо», «partly remote» — только часть времени.
+_REMOTE_NOT_FULL_BEFORE = re.compile(
+    r"(?:^|\W)(?:не|без|нет|no|not|non|частично|частичн\w*|partly|partially|partial)[\s-]+$",
+    re.IGNORECASE,
+)
+# Явный вариант полностью удалённой работы: «полностью удалённо», «или удалённо», «fully remote».
+_REMOTE_FULL_BEFORE = re.compile(
+    r"(?<![\w])(?:полностью|fully|full|100\s*%|или|либо|or)[\s-]+(?:\w+[\s-]+)?$",
+    re.IGNORECASE,
+)
+# Удалёнка только в отдельные дни: «по пятницам», «on Fridays», «2 дня в офисе», «остальные удалённо».
+_SOME_DAYS = re.compile(
+    r"(?<![\w])(?:"
+    r"по\s+(?:понедельникам|вторникам|средам|четвергам|пятницам|субботам|воскресеньям)|"
+    r"(?:on\s+)?(?:mondays|tuesdays|wednesdays|thursdays|fridays|saturdays|sundays)|"
+    r"(?:\d+\s*(?:-\s*\d+\s*)?|один\s+|два\s+|три\s+|четыре\s+|одного\s+|двух\s+|трех\s+)"
+    r"(?:дн\w*|days?)\s+(?:в\s+неделю|(?:a|per)\s+week|(?:в|из)\s+офис\w*|удален\w*|remote|"
+    r"in\s+(?:the\s+)?office|on-?site)|"
+    r"(?:\d+\s*|два\s+|три\s+)?раз\w*\s+в\s+неделю\s+(?:в\s+)?офис\w*|"
+    r"(?:once|twice)\s+a\s+week\s+(?:in|at)\s+(?:the\s+)?office|"
+    r"остальн\w*\s+(?:дни\s+|время\s+)?удален\w*|the\s+rest\s+(?:of\s+the\s+week\s+)?remote"
+    r")(?![\w])",
+    re.IGNORECASE,
+)
+_HYBRID = re.compile(r"(?<![\w])(?:гибрид\w*|hybrid\w*)", re.IGNORECASE)
+_CLAUSE_END = re.compile(r"[.;!?\n]")
 
 
 @dataclass(frozen=True)
@@ -71,7 +99,8 @@ def score_text(
         return reject("empty_text")
 
     head = _head(normalized)
-    remote = _REMOTE.search(normalized) is not None
+    remote_mode = remote_kind(normalized)
+    remote = remote_mode == "full"
 
     title_line = normalized.partition("\n")[0]
     python_at = min((m.start() for t in CORE_PYTHON for m in [_pattern(t).search(title_line)] if m), default=None)
@@ -86,7 +115,7 @@ def score_text(
         if term in ML_TERMS and ai_integration:
             continue
         return reject(f"blocked_term:{term}")
-    if not remote and _has_any(normalized, BLACKLIST_LOCATION):
+    if remote_mode == "limited" or (not remote and location_hit(normalized) is not None):
         return reject("location")
 
     if not _has_any(normalized, VACANCY_MARKERS) and not _has_stem(normalized, STEM_MARKERS):
@@ -239,6 +268,47 @@ def _grade_pattern(term: str) -> re.Pattern[str]:
 def _head(normalized: str) -> str:
     title, _, description = normalized.partition("\n")
     return f"{title}\n{description[:HEAD_CHARS]}"
+
+
+def remote_kind(text: str) -> str | None:
+    """«full» — fully remote work is offered, at least as an option («офис или удалённо»);
+    «limited» — remote is mentioned only negated («без удалёнки»), partially («частично удалённо»)
+    or for some days («удалённо по пятницам», «2 дня в офисе, остальные удалённо», hybrid in the same sentence);
+    None — remote work is not mentioned.
+    """
+    normalized = _normalize(text)
+    kind = None
+    for match in _REMOTE.finditer(normalized):
+        kind = "limited"
+        before = normalized[max(0, match.start() - 30) : match.start()]
+        if _REMOTE_NOT_FULL_BEFORE.search(before):
+            continue
+        if _REMOTE_FULL_BEFORE.search(before):
+            return "full"
+        start = max((m.end() for m in _CLAUSE_END.finditer(normalized, 0, match.start())), default=0)
+        found_end = _CLAUSE_END.search(normalized, match.end())
+        clause = normalized[start : found_end.start() if found_end else len(normalized)]
+        if _SOME_DAYS.search(clause) or _HYBRID.search(clause):
+            continue
+        return "full"
+    return kind
+
+
+def full_remote(text: str) -> bool:
+    return remote_kind(text) == "full"
+
+
+def location_hit(text: str) -> str | None:
+    """First BLACKLIST_LOCATION term in the text; LOCATION_STEMS match with any ending («офисе», «гибридный»)."""
+    normalized = _normalize(text)
+    for term in BLACKLIST_LOCATION:
+        if term in LOCATION_STEMS:
+            pattern = re.compile(rf"(?<![\w]){re.escape(_normalize(term))}\w*", re.IGNORECASE)
+        else:
+            pattern = _pattern(term)
+        if pattern.search(normalized):
+            return term
+    return None
 
 
 def _has_any(text: str, terms: tuple[str, ...]) -> bool:
