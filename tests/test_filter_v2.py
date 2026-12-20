@@ -124,11 +124,10 @@ def test_grade_words_only_count_in_title_and_as_whole_latin_words():
     assert evaluate(_item("Python Developer", f"{GOOD}. Ты будешь работать с тимлидом и head of R&D"))[0] == "pass"
 
 
-def test_senior_in_title_is_penalized_not_rejected(monkeypatch):
+def test_senior_in_title_is_rejected_but_not_in_team_description():
     plain = evaluate(_item("Python Developer"))[1]["score"]
     verdict, senior = evaluate(_item("Senior Python Developer"))
-    assert senior["score"] == plain - 30
-    assert verdict in ("pass", "park")
+    assert (verdict, senior) == ("reject", None)
     assert senior_penalty("Сеньор Python") == 30
     assert senior_penalty("Senior Python", penalty=0) == 0
     assert evaluate(_item("Python Developer", f"{GOOD}. senior в команде"))[1]["score"] == plain

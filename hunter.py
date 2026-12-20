@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import sys
 
 from rich.console import Console
 from rich.table import Table
@@ -16,15 +17,53 @@ from vacancy_hunter.core import (
     split_duplicates,
     unseen,
     write_export_jsonl,
+    write_search_last,
 )
+from vacancy_hunter.database import DatabaseFileError, check_database_file, default_db_path
+from vacancy_hunter.heartbeat import setup_logging, utc_now
 from vacancy_hunter.report import duplicate_note, relevance_label
+from vacancy_hunter.single_instance import (
+    ALREADY_RUNNING_EXIT,
+    BROKEN_DATABASE_EXIT,
+    SEARCH_LOCK_NAME,
+    acquire,
+    release,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    setup_logging("vacancy-search.log")
     args = _parse_args()
+    data_dir = default_db_path().parent
+    try:
+        check_database_file(default_db_path(), deep=True)
+    except DatabaseFileError as exc:
+        logger.error("%s", exc)
+        sys.exit(BROKEN_DATABASE_EXIT)
+    if args.stats or args.export:
+        _run(args)
+        return
+    lock = acquire(data_dir / SEARCH_LOCK_NAME)
+    if lock is None:
+        logger.error("Поиск вакансий уже запущен другим процессом (%s занят), этот запуск завершён", SEARCH_LOCK_NAME)
+        sys.exit(ALREADY_RUNNING_EXIT)
+    started_at = utc_now()
+    try:
+        _run(args)
+    except DatabaseFileError as exc:
+        logger.error("%s", exc)
+        sys.exit(BROKEN_DATABASE_EXIT)
+    except Exception as exc:
+        logger.exception("Поиск вакансий завершился с ошибкой")
+        write_search_last(data_dir, started_at=started_at, status="error", error=type(exc).__name__)
+        sys.exit(1)
+    finally:
+        release(lock)
+
+
+def _run(args: argparse.Namespace) -> None:
     if args.export:
         path = write_export_jsonl(args.days)
         logger.info("Экспорт за %s дн. записан: %s", args.days, path)
@@ -45,6 +84,14 @@ def main() -> None:
 
     result = run_search(notify=not args.no_notify, show_all=args.all)
     logger.info("Дайджест записан: %s", result.digest_path.name)
+    if result.delivery is not None:
+        logger.info(
+            "Отправлено карточек: %s, в файле: %s, в очереди: %s%s",
+            result.delivery["sent_cards"],
+            result.delivery["sent_in_file"],
+            result.delivery["queued"],
+            f", ошибка: {result.delivery['error']}" if result.delivery["error"] else "",
+        )
     _print_vacancies(result.selected, "Новые вакансии")
 
 

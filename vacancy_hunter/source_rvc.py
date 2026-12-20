@@ -44,9 +44,7 @@ def fetch_rvc() -> list[dict]:
             continue
         detail = _call_tool("get_job", {"masked_id": item["id"]}, expected_status="detail")
         job = (detail or {}).get("job") or {}
-        if str(job.get("seniority_level") or "").upper() == "SENIOR":
-            logger.info("RVC: %s отброшена, seniority_level=SENIOR", item["id"])
-            continue
+        # Keep structured grades until the common gate can journal the rejection.
         vacancies.append(apply_job_detail(item, job))
     return vacancies
 

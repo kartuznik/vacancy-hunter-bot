@@ -35,7 +35,10 @@ class _Response:
 
 
 def test_hard_blacklist_rejects_even_with_whitelist():
-    assert score_text("Python React developer, backend", now=NOW) is None
+    assert score_text("React Python developer, backend, fastapi", now=NOW) is None
+    assert score_text("PHP developer\nPython, fastapi", now=NOW) is None
+    # A second stack after Python in the title is a soft minus, not a block.
+    assert score_text("Python React developer, backend", now=NOW).soft_hits == ("react",)
 
 
 def test_missing_whitelist_rejects():
@@ -84,12 +87,11 @@ def _titled(title: str, description: str = "") -> dict:
     return {"source": "habr", "url": "https://career.habr.com/v/1", "title": title, "description": description}
 
 
-def test_team_lead_in_title_is_rejected_and_senior_is_penalized():
+def test_team_lead_and_senior_in_title_are_rejected():
     assert evaluate(_titled("Python developer team lead fastapi"))[0] == "reject"
     assert score_text("Python developer senior fastapi", now=NOW).score == 30
     verdict, item = evaluate(_titled("Python developer senior fastapi удаленно"))
-    assert verdict == "park"
-    assert item["score"] == 30 + 15 - 30
+    assert (verdict, item) == ("reject", None)
 
 
 def test_soft_hit_is_unique_and_middle_plus_matches():

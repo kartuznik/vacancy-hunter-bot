@@ -14,6 +14,14 @@ LABEL_PREFIX = "lbl:"
 DOWNLOAD_PREFIX = "dl:"
 EMPTY_DIGEST_MARKER = "Новых вакансий нет."
 FRESH_MARK = "🆕 свежая"
+SOURCES_DOWN_TEXT = "⚠️ Источники недоступны: все источники вернули 0 вакансий."
+SOURCE_TITLES = {"hh": "HH.ru", "habr": "Habr", "telegram": "Telegram", "rvc": "RVC"}
+STATUS_TEXT = {
+    "ok": "ок",
+    "partial": "частично, были ошибки",
+    "empty": "пустой ответ без ошибок",
+    "error": "сбой",
+}
 
 SECTION_ORDER: tuple[tuple[str, str], ...] = (
     ("hh", "🟢 HH.ru"),
@@ -35,10 +43,42 @@ class DigestStats:
     duplicates: int = 0
     collected_rvc: int = 0
     parked: int = 0
+    source_status: tuple[tuple[str, str, str], ...] = ()
 
     @property
     def collected_total(self) -> int:
         return self.collected_hh + self.collected_habr + self.collected_telegram + self.collected_rvc
+
+    @property
+    def sources_down(self) -> bool:
+        return bool(self.source_status) and self.collected_total == 0
+
+    def status_note(self, source: str) -> str:
+        for name, status, error in self.source_status:
+            if name == source:
+                if status == "ok":
+                    return ""
+                text = STATUS_TEXT.get(status, status)
+                return f" ({text}: {error})" if error and status in ("error", "partial") else f" ({text})"
+        return ""
+
+
+def sources_down_lines(stats: DigestStats) -> list[str]:
+    """Сбой и пустой ответ различаются: по каждому источнику свой статус."""
+    if not stats.sources_down:
+        return []
+    failed = [name for name, status, _error in stats.source_status if status == "error"]
+    empty = [name for name, status, _error in stats.source_status if status != "error"]
+    lines = [SOURCES_DOWN_TEXT]
+    if failed:
+        lines.append("Сбой: " + ", ".join(SOURCE_TITLES.get(name, name) for name in failed) + ".")
+    if empty:
+        lines.append(
+            "Ответили без ошибок, но пусто: "
+            + ", ".join(SOURCE_TITLES.get(name, name) for name in empty)
+            + ". Проверьте, не изменилась ли разметка страниц."
+        )
+    return lines
 
 
 def relevance_label(score: int) -> str:
@@ -57,8 +97,13 @@ def build_stats(
     duplicates: list[dict] | None = None,
     *,
     parked: int = 0,
+    source_status: dict[str, dict] | None = None,
 ) -> DigestStats:
     ranked = sorted(passed, key=_sort_key)
+    statuses = tuple(
+        (name, str(info.get("status") or ""), str(info.get("error") or ""))
+        for name, info in (source_status or {}).items()
+    )
     return DigestStats(
         collected_hh=len(collected.get("hh") or []),
         collected_habr=len(collected.get("habr") or []),
@@ -70,6 +115,7 @@ def build_stats(
         duplicates=len(duplicates or []),
         collected_rvc=len(collected.get("rvc") or []),
         parked=parked,
+        source_status=statuses,
     )
 
 
@@ -98,6 +144,9 @@ def render_markdown(
     duplicates: list[dict] | None = None,
 ) -> str:
     lines = [f"# Дайджест вакансий {day}", ""]
+    alert = sources_down_lines(stats)
+    if alert:
+        lines.extend([*alert, ""])
     if not items:
         lines.extend([EMPTY_DIGEST_MARKER, ""])
     for title, source, payload in _sections(items):
@@ -140,7 +189,12 @@ def telegram_blocks(
 
 def telegram_card_messages(items: list[dict]) -> list[tuple[str, dict]]:
     """Одно сообщение на карточку; заголовки раздела и канала входят в первую карточку."""
-    messages: list[tuple[str, dict]] = []
+    return [(text, markup) for text, markup, _item in telegram_card_entries(items)]
+
+
+def telegram_card_entries(items: list[dict]) -> list[tuple[str, dict, dict]]:
+    """Как telegram_card_messages, но с вакансией: её отмечают виденной после отправки."""
+    messages: list[tuple[str, dict, dict]] = []
     for title, source, payload in _sections(items):
         header = f"<b>{escape(title)}</b>"
         groups = payload if source == "telegram" else [(None, payload)]
@@ -150,9 +204,29 @@ def telegram_card_messages(items: list[dict]) -> list[tuple[str, dict]]:
             for item in rows:
                 card = _telegram_card(item)
                 text = f"{header}\n\n{card}" if header else card
-                messages.append((text, card_keyboard(item)))
+                messages.append((text, card_keyboard(item), item))
                 header = ""
     return messages
+
+
+def render_rest_markdown(items: list[dict], *, day: str) -> str:
+    """Файл с остальными подходящими вакансиями, которые не вошли в топ карточек."""
+    lines = [f"# Остальные подходящие вакансии {day}", "", f"Всего: {len(items)}", ""]
+    for title, source, payload in _sections(items):
+        lines.extend([f"## {title}", ""])
+        if source == "telegram":
+            for channel, rows in payload:
+                lines.extend([f"### {channel}", ""])
+                for item in rows:
+                    lines.extend(_markdown_card(item, "####"))
+        else:
+            for item in payload:
+                lines.extend(_markdown_card(item, "###"))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def sources_down_message(stats: DigestStats) -> str:
+    return "\n".join(escape(line) for line in sources_down_lines(stats))
 
 
 def telegram_tail_blocks(stats: DigestStats, duplicates: list[dict] | None = None) -> list[str]:
@@ -219,6 +293,7 @@ def _markdown_card(item: dict, heading: str) -> list[str]:
         f"- Возраст: {age_display(item)}",
         f"- Ссылка: {item.get('url')}",
         f"- {_matches(item)}",
+        *(f"- ⚠️ {warning}" for warning in _warnings(item)),
         "",
         excerpt or "Описание отсутствует.",
         "",
@@ -232,7 +307,15 @@ def _telegram_card(item: dict) -> str:
     age = escape(age_display(item))
     link = escape(item.get("url") or "")
     matches = escape(_matches(item))
-    return f"{label} <b>{title}</b>\nЗарплата: {salary}\nВозраст: {age}\nСсылка: {link}\n{matches}"
+    text = f"{label} <b>{title}</b>\nЗарплата: {salary}\nВозраст: {age}\nСсылка: {link}\n{matches}"
+    for warning in _warnings(item):
+        text += f"\n⚠️ {escape(warning)}"
+    return text
+
+
+def _warnings(item: dict) -> list[str]:
+    cleaned = (str(warning).strip().lstrip("⚠\ufe0f ").strip() for warning in item.get("warnings") or ())
+    return [warning for warning in cleaned if warning]
 
 
 def salary_display(item: dict) -> str:
@@ -293,10 +376,10 @@ def _markdown_summary(stats: DigestStats) -> list[str]:
         f"- Новых: {stats.new_count}",
         f"- Дубликаты из других каналов: {stats.duplicates}",
         f"- На парковке: {stats.parked}",
-        f"- HH.ru — {stats.collected_hh}",
-        f"- Habr — {stats.collected_habr}",
-        f"- Telegram — {stats.collected_telegram}",
-        f"- RVC — {stats.collected_rvc}",
+        f"- HH.ru — {stats.collected_hh}{stats.status_note('hh')}",
+        f"- Habr — {stats.collected_habr}{stats.status_note('habr')}",
+        f"- Telegram — {stats.collected_telegram}{stats.status_note('telegram')}",
+        f"- RVC — {stats.collected_rvc}{stats.status_note('rvc')}",
         "",
         "### Топ-3 по скору",
         "",
@@ -315,7 +398,9 @@ def _markdown_summary(stats: DigestStats) -> list[str]:
 
 
 def _telegram_summary(stats: DigestStats) -> str:
+    alert = [escape(line) for line in sources_down_lines(stats)]
     lines = [
+        *alert,
         "<b>Сводка</b>",
         f"Всего собрано: {stats.collected_total}",
         f"Отсеяно фильтром: {stats.rejected}",
@@ -323,10 +408,10 @@ def _telegram_summary(stats: DigestStats) -> str:
         f"Новых: {stats.new_count}",
         f"Дубликаты из других каналов: {stats.duplicates}",
         f"На парковке: {stats.parked}",
-        f"HH.ru — {stats.collected_hh}",
-        f"Habr — {stats.collected_habr}",
-        f"Telegram — {stats.collected_telegram}",
-        f"RVC — {stats.collected_rvc}",
+        f"HH.ru — {stats.collected_hh}{escape(stats.status_note('hh'))}",
+        f"Habr — {stats.collected_habr}{escape(stats.status_note('habr'))}",
+        f"Telegram — {stats.collected_telegram}{escape(stats.status_note('telegram'))}",
+        f"RVC — {stats.collected_rvc}{escape(stats.status_note('rvc'))}",
         "",
         "<b>Топ-3 по скору</b>",
     ]
