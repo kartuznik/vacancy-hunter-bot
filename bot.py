@@ -73,6 +73,7 @@ from vacancy_hunter.feedback import (
     record_verdict,
     reset_journal,
     reset_override,
+    settings_command,
     undo_event,
     undo_latest_junk,
 )
@@ -118,6 +119,7 @@ COMMANDS = (
     BotCommand(command="suggestions", description="Предложения по фильтрам"),
     BotCommand(command="overrides", description="Подмены настроек из оценок"),
     BotCommand(command="override_reset", description="Откатить подмену настройки"),
+    BotCommand(command="settings", description="Настройки фильтра: порог лет для Senior"),
     BotCommand(command="feedback_reset", description="Очистить журнал оценок"),
     BotCommand(command="letter", description="Сопроводительное письмо к вакансии"),
     BotCommand(command="help", description="Справка по командам"),
@@ -147,7 +149,8 @@ HELP_TEXT = (
     "/feedback_history [N] — последние оценки, N от 1 до 30\n"
     "/suggestions — предложения по фильтрам, применяются только после подтверждения\n"
     "/overrides — подмены настроек, принятые из предложений\n"
-    "/override_reset КЛЮЧ — вернуть MIN_SALARY_RUB, PENALTY_SENIOR или EXCLUDED_GRADES_EXTRA к config.py\n"
+    "/override_reset КЛЮЧ — вернуть MIN_SALARY_RUB, PENALTY_SENIOR, EXCLUDED_GRADES_EXTRA или SENIOR_MIN_YEARS к config.py\n"
+    "/settings — настройки фильтра; /settings senior_years N — с какого опыта в годах вакансия считается Senior\n"
     "/feedback_reset — очистить журнал и непринятые предложения\n"
     "/letter — список вакансий последнего дайджеста; /letter номер или ссылка — письмо\n"
     "/help — эта справка\n"
@@ -698,6 +701,14 @@ async def override_reset_command(message: Message) -> None:
     if await _deny(message):
         return
     text = await asyncio.to_thread(reset_override, SeenStore(), _command_argument(message.text))
+    await message.answer(text)
+
+
+@dispatcher.message(Command("settings"))
+async def settings_handler(message: Message) -> None:
+    if await _deny(message):
+        return
+    text = await asyncio.to_thread(settings_command, SeenStore(), _command_argument(message.text))
     await message.answer(text)
 
 

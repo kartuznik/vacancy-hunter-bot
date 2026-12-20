@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from config import MIN_SALARY_RUB, PENALTY_SENIOR
+from config import MIN_SALARY_RUB, PENALTY_SENIOR, SENIOR_MIN_YEARS
 from vacancy_hunter.core import GateSettings, default_gates, evaluate
 from vacancy_hunter.database import SeenStore, content_hash
 from vacancy_hunter.filter_and_score import excluded_grade, position_grade, senior_penalty
@@ -39,7 +39,9 @@ SALARY_CEILING = 400_000
 PENALTY_FLOOR = 0
 PENALTY_CEILING = 60
 PENALTY_STEP = 10
-OVERRIDE_KEYS = ("MIN_SALARY_RUB", "PENALTY_SENIOR", "EXCLUDED_GRADES_EXTRA")
+SENIOR_YEARS_FLOOR = 2
+SENIOR_YEARS_CEILING = 15
+OVERRIDE_KEYS = ("MIN_SALARY_RUB", "PENALTY_SENIOR", "EXCLUDED_GRADES_EXTRA", "SENIOR_MIN_YEARS")
 GRADE_DICTIONARY = ("architect", "архитектор", "staff")
 REASONS = {
     "c": "спам-компания или канал",
@@ -162,7 +164,8 @@ def effective_gates(store: SeenStore | None) -> GateSettings:
     extra_row = rows.get("EXCLUDED_GRADES_EXTRA")
     extra = _safe_extra(_extra_grades(extra_row["value"]) if extra_row else ())
     grades = tuple(dict.fromkeys([*base.excluded_grades, *extra]))
-    return GateSettings(salary, penalty, grades)
+    years = _bounded_int(rows.get("SENIOR_MIN_YEARS"), SENIOR_YEARS_FLOOR, SENIOR_YEARS_CEILING, base.senior_min_years)
+    return GateSettings(salary, penalty, grades, years)
 
 
 def refresh_suggestions(store: SeenStore, *, now: datetime | None = None) -> list[dict]:
@@ -354,6 +357,7 @@ def overrides_report(store: SeenStore) -> str:
         "MIN_SALARY_RUB": str(MIN_SALARY_RUB),
         "PENALTY_SENIOR": str(PENALTY_SENIOR),
         "EXCLUDED_GRADES_EXTRA": "пусто",
+        "SENIOR_MIN_YEARS": str(SENIOR_MIN_YEARS),
     }
     lines = ["Подмены настроек:"]
     for key in OVERRIDE_KEYS:
@@ -372,13 +376,51 @@ def overrides_report(store: SeenStore) -> str:
 def reset_override(store: SeenStore, raw_key: str, *, now: datetime | None = None) -> str:
     key = raw_key.strip().upper()
     if key not in OVERRIDE_KEYS:
-        return "Ключ не найден. Доступны: MIN_SALARY_RUB, PENALTY_SENIOR, EXCLUDED_GRADES_EXTRA."
+        return "Ключ не найден. Доступны: " + ", ".join(OVERRIDE_KEYS) + "."
     row = store.delete_override(key)
     if row is None:
         return f"Подмены {key} нет."
     if row["suggestion_id"]:
         store.set_suggestion_status(int(row["suggestion_id"]), "reverted", _stamp(now))
     return f"{key} снова берётся из config.py."
+
+
+SETTINGS_HELP = (
+    "Изменить: /settings senior_years N (от {low} до {high}).\n"
+    "Вернуть значение из config.py: /settings senior_years reset"
+)
+
+
+def settings_command(store: SeenStore, argument: str, *, now: datetime | None = None) -> str:
+    """/settings: show tunable filter values or change the Senior experience threshold."""
+    parts = argument.split()
+    help_text = SETTINGS_HELP.format(low=SENIOR_YEARS_FLOOR, high=SENIOR_YEARS_CEILING)
+    if not parts:
+        gates = effective_gates(store)
+        source = "подмена" if "SENIOR_MIN_YEARS" in store.override_map() else "config.py"
+        return (
+            "Настройки фильтра:\n"
+            f"• senior_years = {gates.senior_min_years} ({source}): опыт от стольких лет считается Senior и отсеивается\n"
+            f"• MIN_SALARY_RUB = {gates.min_salary_rub}\n"
+            f"{help_text}"
+        )
+    if parts[0].casefold() != "senior_years" or len(parts) != 2:
+        return f"Неизвестная настройка.\n{help_text}"
+    if parts[1].casefold() == "reset":
+        store.delete_override("SENIOR_MIN_YEARS")
+        return f"senior_years снова берётся из config.py: {SENIOR_MIN_YEARS}."
+    try:
+        value = int(parts[1])
+    except ValueError:
+        return f"Нужно целое число.\n{help_text}"
+    if not SENIOR_YEARS_FLOOR <= value <= SENIOR_YEARS_CEILING:
+        return f"Значение вне допустимых границ.\n{help_text}"
+    previous = effective_gates(store).senior_min_years
+    store.upsert_override(
+        key="SENIOR_MIN_YEARS", value=str(value), suggestion_id=None,
+        previous_value=str(previous), applied_at=_stamp(now),
+    )
+    return f"senior_years: {previous} → {value}. Действует со следующего поиска."
 
 
 def reset_journal(store: SeenStore) -> str:
@@ -506,7 +548,8 @@ def grade_misses(store: SeenStore, *, now: datetime | None = None) -> str:
     for event in marked:
         card = store.card_snapshot(str(event["content_hash"]))
         item = archive_item(card) if card else {"title": str(event["title"] or ""), "description": "", "company": ""}
-        if position_grade(item["title"], item["description"], gates.excluded_grades, company=item["company"]):
+        if position_grade(item["title"], item["description"], gates.excluded_grades, company=item["company"],
+                          senior_min_years=gates.senior_min_years):
             continue
         misses.append((event, item))
     lines = [
@@ -667,11 +710,11 @@ def _with_proposal(gates: GateSettings, patterns: list[str], proposal: Proposal)
     if proposal.kind == "blacklist":
         return gates, [*patterns, str(proposal.payload["pattern"])]
     if proposal.kind == "min_salary":
-        return GateSettings(int(proposal.payload["value"]), gates.penalty_senior, gates.excluded_grades), list(patterns)
+        return gates._replace(min_salary_rub=int(proposal.payload["value"])), list(patterns)
     if proposal.kind == "penalty_senior":
-        return GateSettings(gates.min_salary_rub, int(proposal.payload["value"]), gates.excluded_grades), list(patterns)
+        return gates._replace(penalty_senior=int(proposal.payload["value"])), list(patterns)
     grades = tuple(dict.fromkeys([*gates.excluded_grades, str(proposal.payload["word"])]))
-    return GateSettings(gates.min_salary_rub, gates.penalty_senior, grades), list(patterns)
+    return gates._replace(excluded_grades=grades), list(patterns)
 
 
 def _write_number(store: SeenStore, key: str, value: int, suggestion_id: int, previous: int, now: datetime) -> None:

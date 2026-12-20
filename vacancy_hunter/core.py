@@ -25,6 +25,7 @@ from config import (
     PARK_FLOOR,
     PASS_SCORE,
     PENALTY_SENIOR,
+    SENIOR_MIN_YEARS,
     get_settings,
 )
 from vacancy_hunter.database import OUTBOX_GIVE_UP_ATTEMPTS, SeenStore, default_db_path, title_key
@@ -91,10 +92,11 @@ class GateSettings(NamedTuple):
     min_salary_rub: int
     penalty_senior: int
     excluded_grades: tuple[str, ...]
+    senior_min_years: int = SENIOR_MIN_YEARS
 
 
 def default_gates() -> GateSettings:
-    return GateSettings(MIN_SALARY_RUB, PENALTY_SENIOR, EXCLUDED_GRADES)
+    return GateSettings(MIN_SALARY_RUB, PENALTY_SENIOR, EXCLUDED_GRADES, SENIOR_MIN_YEARS)
 
 
 def digests_dir() -> Path:
@@ -663,7 +665,7 @@ def evaluate(
     if level == "senior" or (level in ("lead", "head") and level in gates.excluded_grades):
         return reject(f"grade:{level}")
     grade = position_grade(title, item.get("description") or "", gates.excluded_grades,
-                           company=item.get("company") or "")
+                           company=item.get("company") or "", senior_min_years=gates.senior_min_years)
     if grade:
         return reject(f"grade:{grade}")
     salary = parse_salary(item)

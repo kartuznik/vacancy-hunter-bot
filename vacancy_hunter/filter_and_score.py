@@ -195,13 +195,13 @@ _INCIDENTAL = re.compile(
 
 
 def position_grade(title: str, description: str, grades: tuple[str, ...] = EXCLUDED_GRADES,
-                   *, company: str = "") -> str | None:
+                   *, company: str = "", senior_min_years: int = SENIOR_MIN_YEARS) -> str | None:
     """Strict level from a job heading or metadata, not from incidental prose."""
     other = excluded_grade(title, tuple(g for g in grades if g not in ("lead", "head")))
     text = _normalize(f"{title}\n{description}")
     if text.count("📍") >= 3 or "дайджест" in text.casefold():
         return other
-    if _ARCHITECT.search(_normalize(title)) or experience_years(text) >= SENIOR_MIN_YEARS:
+    if _ARCHITECT.search(_normalize(title)) or experience_years(text) >= senior_min_years:
         return "senior"
     lines = [s.strip() for s in text.splitlines() if s.strip()]
     found = other
