@@ -6,6 +6,7 @@ import asyncio
 import logging
 import sys
 import time
+from pathlib import Path
 from datetime import datetime
 from html import escape
 
@@ -86,6 +87,15 @@ from vacancy_hunter.reason_feedback import (
     reason_views,
     refresh_reason_suggestions,
 )
+from vacancy_hunter.restart_requests import BUTTONS as RESTART_BUTTONS
+from vacancy_hunter.restart_requests import (
+    MENU_TEXT as RESTART_MENU_TEXT,
+    RESTART_PREFIX,
+    clear_notice,
+    notice_text,
+    read_notice,
+    request_restart,
+)
 from vacancy_hunter.health import build_health_report
 from vacancy_hunter.letter import compose_letter
 from vacancy_hunter.report import DOWNLOAD_PREFIX, FAVORITE_PREFIX, LABEL_PREFIX, relevance_label
@@ -158,6 +168,7 @@ COMMANDS = (
     BotCommand(command="letter", description="Сопроводительное письмо к вакансии"),
     BotCommand(command="help", description="Справка по командам"),
     BotCommand(command="health", description="Самодиагностика системы"),
+    BotCommand(command="restart", description="Перезапустить бота вакансий, заказов или оба"),
     BotCommand(command="stats", description="Статистика поиска"),
     BotCommand(command="add_channel", description="Добавить канал поиска"),
     BotCommand(command="remove_channel", description="Удалить канал из поиска"),
@@ -190,6 +201,7 @@ HELP_TEXT = (
     "/letter — список вакансий последнего дайджеста; /letter номер или ссылка — письмо\n"
     "/help — эта справка\n"
     "/health — самодиагностика системы\n"
+    "/restart — кнопки перезапуска бота вакансий, бота заказов или обоих (выполняет сторож)\n"
     "/stats — статистика поиска по базе\n"
     "/add_channel имя [имя ...] — добавить один или несколько каналов через пробел\n"
     "/remove_channel имя — удалить канал из поиска\n"
@@ -737,6 +749,53 @@ async def reason_rules_handler(message: Message) -> None:
     await message.answer(text)
 
 
+def restart_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=text, callback_data=f"{RESTART_PREFIX}{code}")] for code, text in RESTART_BUTTONS
+        ]
+    )
+
+
+def restart_reply(payload: str, *, owner: bool, data_dir: Path | None = None) -> str:
+    """Answer for a rst: button; only the owner's tap writes a request for the watchdog."""
+    if not owner:
+        return "Доступно только владельцу."
+    return request_restart(data_dir or default_db_path().parent, payload, via="vacancy")
+
+
+@dispatcher.message(Command("restart"))
+async def restart_command(message: Message) -> None:
+    if await _deny(message):
+        return
+    await message.answer(RESTART_MENU_TEXT, reply_markup=restart_keyboard())
+
+
+@dispatcher.callback_query(F.data.startswith(RESTART_PREFIX))
+async def restart_card(query: CallbackQuery) -> None:
+    owner = _is_owner_query(query)
+    payload = (query.data or "")[len(RESTART_PREFIX) :]
+    text = await asyncio.to_thread(restart_reply, payload, owner=owner)
+    if owner:
+        logger.info("Запрос перезапуска из Telegram: %s", payload)
+    await query.answer(text[:200], show_alert=not owner)
+
+
+async def announce_restart(bot: Bot, chat_id: str, data_dir: Path) -> bool:
+    """After a watchdog restart tells the owner the bot is running again; the notice is removed once sent."""
+    notice = read_notice(data_dir)
+    if notice is None or not chat_id:
+        return False
+    logger.info("Запуск после перезапуска сторожем: %s", notice.get("reason"))
+    try:
+        await bot.send_message(chat_id, notice_text("vacancy", notice))
+    except Exception as exc:
+        logger.warning("Сообщение о перезапуске не отправлено: %s", type(exc).__name__)
+        return False
+    clear_notice(data_dir)
+    return True
+
+
 def card_actions_keyboard(prefix: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -1248,6 +1307,7 @@ async def _run() -> None:
     heartbeat = _spawn(heartbeat_loop(bot))
     try:
         await start_telegram(bot)
+        await announce_restart(bot, settings.chat_id, default_db_path().parent)
         start_weekly_report(bot, settings)
         await poll_forever(bot)
     finally:

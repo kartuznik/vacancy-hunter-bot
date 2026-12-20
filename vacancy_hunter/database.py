@@ -24,6 +24,9 @@ SQLITE_HEADER = b"SQLite format 3\x00"
 OUTBOX_GIVE_UP_ATTEMPTS = 5
 HASH_PREFIX_CHARS = 32
 LABELS = ("relevant", "junk")
+# Правила из причин, которые больше не действуют: вакансия с офисом и удалёнкой подходит.
+RETIRED_REASON_RULES: tuple[tuple[str, str], ...] = (("office", "офис или удалёнка"),)
+
 _ARCHIVE_TABLES = (
     """
     CREATE TABLE IF NOT EXISTS vacancy_cards (
@@ -1216,6 +1219,14 @@ class SeenStore:
             )
             for statement in _ARCHIVE_TABLES:
                 connection.execute(statement)
+            for kind, term in RETIRED_REASON_RULES:
+                connection.execute("DELETE FROM reason_rules WHERE kind = ? AND term = ?", (kind, term))
+                connection.execute(
+                    "UPDATE reason_suggestions SET status = 'reverted', "
+                    "decided_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') "
+                    "WHERE kind = ? AND term = ? AND status IN ('pending', 'accepted')",
+                    (kind, term),
+                )
             card_columns = {row[1] for row in connection.execute("PRAGMA table_info(vacancy_cards)")}
             for column, kind in _CARD_COLUMNS:
                 if column not in card_columns:

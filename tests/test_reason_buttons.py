@@ -29,11 +29,19 @@ from vacancy_hunter.reason_feedback import (
     reason_views,
     refresh_reason_suggestions,
 )
-from vacancy_hunter.reason_rules import EMPTY_RULES, ReasonRules, degree_requirement, rule_hit
+from vacancy_hunter.reason_rules import (
+    EMPTY_RULES,
+    OFFICE_PHRASES,
+    ReasonRules,
+    degree_requirement,
+    has_remote,
+    rule_hit,
+)
 from vacancy_hunter.report import HASH_PREFIX_CHARS
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 GOOD = "Python-разработчик удаленно, fastapi, django."
+ON_SITE = "Python-разработчик, fastapi, django."
 
 
 def _store(tmp_path: Path) -> SeenStore:
@@ -189,7 +197,7 @@ def _mark_many(store: SeenStore, codes: list[str], description: str = GOOD, *, s
 
 def test_no_proposal_before_three_marks(tmp_path):
     store = _store(tmp_path)
-    office = GOOD + " Гибридный формат: 2 дня в офисе."
+    office = ON_SITE + " Гибридный формат: 2 дня в офисе."
     assert _mark_many(store, ["r"], office, count=2) == []
     assert refresh_reason_suggestions(store, now=NOW) == []
     assert _pending(store) == set()
@@ -199,7 +207,7 @@ def test_no_proposal_before_three_marks(tmp_path):
 
 def test_office_proposal_shows_phrases_and_forecast(tmp_path):
     store = _store(tmp_path)
-    office = GOOD + " Гибридный формат: 2 дня в офисе."
+    office = ON_SITE + " Гибридный формат: 2 дня в офисе."
     created = _mark_many(store, ["r"], office)
     assert created[0]["junk"] == 3 and created[0]["relevant"] == 0
     _relevant(store, "https://habr.com/vacancies/9", office)
@@ -212,7 +220,7 @@ def test_office_proposal_shows_phrases_and_forecast(tmp_path):
 
 def test_proposal_applies_only_after_accept(tmp_path):
     store = _store(tmp_path)
-    office = GOOD + " Гибридный формат."
+    office = ON_SITE + " Гибридный формат."
     created = _mark_many(store, ["r"], office)
     fresh = _card("https://habr.com/vacancies/50", office)
     assert evaluate(fresh, [], effective_gates(store))[0] != "reject"
@@ -226,7 +234,7 @@ def test_proposal_applies_only_after_accept(tmp_path):
 
 def test_declined_proposal_never_returns(tmp_path):
     store = _store(tmp_path)
-    office = GOOD + " Гибридный формат."
+    office = ON_SITE + " Гибридный формат."
     created = _mark_many(store, ["r"], office)
     assert decline_reason_suggestion(store, created[0]["id"], now=NOW) == "Предложение отклонено и больше не появится."
     assert _mark_many(store, ["r"], office, start=4, count=8) == []
@@ -267,7 +275,7 @@ def test_not_vacancy_and_sphere_proposals(tmp_path):
 
 def test_multi_reason_mark_counts_for_each_reason(tmp_path):
     store = _store(tmp_path)
-    text = GOOD + " Гибридный формат. Обязательно высшее образование."
+    text = ON_SITE + " Гибридный формат. Обязательно высшее образование."
     created = _mark_many(store, ["r", "h"], text)
     assert {(item["kind"], item["term"]) for item in created} == {("office", "гибрид"), ("education", "degree_required")}
 
@@ -293,7 +301,8 @@ def test_rule_hit_kinds():
     assert rule_hit("Python", GOOD, EMPTY_RULES) is None
     rules = ReasonRules(office=("гибрид",), experience_years=3, degree_required=True,
                         not_vacancy=("дайджест",), sphere=("казино",))
-    assert rule_hit("Python", GOOD + " Гибрид, удалённо по пятницам", rules) == "location:гибрид"
+    assert rule_hit("Python", GOOD + " Гибрид, удалённо по пятницам", rules) is None
+    assert rule_hit("Python", ON_SITE + " Гибрид", rules) == "location:гибрид"
     assert rule_hit("Python", GOOD + "\nОпыт от 5 лет", rules) == "experience:3"
     assert rule_hit("Python", GOOD + "\nОпыт от 1 года", rules) is None
     assert rule_hit("Дайджест", GOOD, rules) == "not_vacancy:дайджест"
@@ -301,3 +310,67 @@ def test_rule_hit_kinds():
     assert rule_hit("Python", GOOD + "\nПолная ставка", ReasonRules(sphere=("ставки",))) is None
     assert degree_requirement("Высшее образование обязательно") is not None
     assert degree_requirement("Высшее образование желательно") is None
+
+
+OFFICE_RULES = ReasonRules(office=("гибрид", "в офисе", "офис", "on-site"))
+
+
+def test_office_or_remote_wording_is_kept():
+    for text in (
+        "Работа в офисе или удалённо",
+        "Работа в офисе или удаленно",
+        "Офис или удалёнка на выбор",
+        "Office or remote",
+        "Hybrid or fully remote",
+        "On-site in Berlin, remotely possible",
+        "Офис в Москве, можно work from home",
+        "Офис, WFH по пятницам",
+        "Удалённая работа, офис по желанию",
+    ):
+        assert has_remote(text), text
+        assert rule_hit("Python Developer", text, OFFICE_RULES) is None, text
+
+
+def test_office_or_hybrid_only_is_rejected_when_rule_accepted():
+    cases = {
+        "Работа в офисе": "location:в офисе",
+        "Office": "location:офис",
+        "Гибридный формат": "location:гибрид",
+        "Hybrid": "location:гибрид",
+        "Onsite only": "location:on-site",
+        "In-office, Berlin": "location:офис",
+        "Гибрид, частично удалённо": "location:гибрид",
+        "Офис, без удалёнки": "location:офис",
+        "Офис, не удаленно": "location:офис",
+    }
+    for text, reason in cases.items():
+        assert not has_remote(text), text
+        assert rule_hit("Python Developer", text, OFFICE_RULES) == reason, text
+    assert rule_hit("Python Developer", "Работа в офисе", EMPTY_RULES) is None
+
+
+def test_office_phrases_cover_russian_and_english_variants():
+    from vacancy_hunter.reason_rules import phrase_hits
+
+    assert "офис или удалёнка" not in OFFICE_PHRASES
+    for word in ("офис", "office", "гибрид", "hybrid", "on-site", "onsite", "in-office"):
+        assert phrase_hits(f"Формат: {word}", OFFICE_PHRASES), word
+
+
+def test_office_proposal_ignores_cards_with_remote_option(tmp_path):
+    store = _store(tmp_path)
+    assert _mark_many(store, ["r"], ON_SITE + " Работа в офисе или удалённо.") == []
+    assert refresh_reason_suggestions(store, now=NOW) == []
+
+
+def test_accepted_office_or_remote_rule_is_retired(tmp_path):
+    store = _store(tmp_path)
+    suggestion_id = store.insert_reason_suggestion(
+        reason="r", kind="office", term="офис или удалёнка", payload="{}", evidence="[]", created_at=NOW.isoformat()
+    )
+    store.add_reason_rule("office", "офис или удалёнка", suggestion_id, NOW.isoformat())
+    store.set_reason_suggestion_status(suggestion_id, "accepted", NOW.isoformat())
+    reopened = SeenStore(store.path)
+    assert reopened.reason_rule_rows() == []
+    assert reopened.reason_suggestion(suggestion_id)["status"] == "reverted"
+    assert effective_gates(reopened).reason_rules.office == ()

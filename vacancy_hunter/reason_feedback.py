@@ -25,11 +25,11 @@ from vacancy_hunter.feedback import (
 )
 from vacancy_hunter.reason_rules import (
     NOT_VACANCY_PHRASES,
-    OFFICE_PHRASES,
     SPHERE_WORDS,
     degree_requirement,
     experience_requirements,
     head,
+    office_only_hits,
     phrase_hits,
     with_rule,
 )
@@ -106,8 +106,9 @@ def suggestion_text(kind: str, term: str, payload: dict, marks: int, junk: int, 
     reason = REASONS[KIND_REASON[kind]]
     examples = [str(item) for item in payload.get("examples", [])][:MAX_EXAMPLES]
     if kind == "office":
-        lines = [f"«{reason}»: отсеивать вакансии с формулировкой «{term}», даже если в тексте есть «удалённо».",
-                 "Нужна только удалённая работа. Пропущенные формулировки из отмеченных вакансий:"]
+        lines = [f"«{reason}»: отсеивать вакансии с формулировкой «{term}», если удалённая работа не предлагается.",
+                 "Вакансия с офисом и удалёнкой (например, «офис или удалённо», «office or remote») остаётся. "
+                 "Пропущенные формулировки из отмеченных вакансий:"]
     elif kind == "experience":
         lines = [f"«{reason}»: отсеивать вакансии, где требуется опыт от {term} лет и больше.",
                  "Требования к опыту из отмеченных вакансий:"]
@@ -241,7 +242,7 @@ def _candidates(
         if kind in {"office", "not_vacancy", "sphere"}:
             # Словари упорядочены от конкретной фразы к общей: с карточки берётся первая.
             if kind == "office":
-                hits = phrase_hits(text, OFFICE_PHRASES)
+                hits = office_only_hits(text)
             elif kind == "not_vacancy":
                 hits = phrase_hits(head(title, description), NOT_VACANCY_PHRASES)
             else:

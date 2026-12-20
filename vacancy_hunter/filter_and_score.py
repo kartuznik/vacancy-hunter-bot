@@ -39,7 +39,8 @@ _JUNIOR = re.compile(
     re.IGNORECASE,
 )
 _REMOTE = re.compile(
-    r"(?<![\w])(?:remote|удален(?:но|ка|ке|ку|ки|ная|ную|ной|ное|ный|ные)?|дистанционн\w*)(?![\w])",
+    r"(?<![\w])(?:remote|remotely|удален(?:но|ка|ке|ку|ки|ная|ную|ной|ное|ный|ные)?|дистанционн\w*|"
+    r"work(?:ing)?\s+from\s+home|wfh)(?![\w])",
     re.IGNORECASE,
 )
 

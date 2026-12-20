@@ -14,18 +14,30 @@ from vacancy_hunter.filter_and_score import experience_years
 HEAD_CHARS = 300
 SNIPPET_CHARS = 40
 
-# Формулировки офиса и гибрида. Принятая фраза отсеивает вакансию, даже если в тексте есть «удалённо».
+# Формулировки офиса и гибрида. Принятая фраза отсеивает вакансию, только если в тексте
+# нет признака удалённой работы: «офис или удалённо» подходит, «только офис» — нет.
+# Порядок — от конкретной фразы к общей: в предложение попадает первая найденная.
 OFFICE_PHRASES: dict[str, str] = {
-    "гибрид": r"гибрид\w*|hybrid",
-    "дни в офисе": r"\d+\s*(?:-\s*\d+\s*)?(?:дн\w*|раз\w*)\s+в\s+(?:неделю\s+)?(?:в\s+)?офис\w*",
-    "офис или удалёнка": r"офис\w*\s*(?:/|\+|или)\s*удален\w*|удален\w*\s*(?:/|\+|или)\s*офис\w*",
-    "частично удалённо": r"частично\s+удален\w*",
+    "гибрид": r"гибрид\w*|hybrid\w*",
+    "дни в офисе": (
+        r"\d+\s*(?:-\s*\d+\s*)?(?:дн\w*|раз\w*)\s+в\s+(?:неделю\s+)?(?:в\s+)?офис\w*|"
+        r"\d+\s*(?:-\s*\d+\s*)?days?\s+(?:a|per)\s+week\s+(?:in|at)\s+(?:the\s+)?office"
+    ),
+    "частично удалённо": r"частично\s+удален\w*|partially\s+remote|partly\s+remote",
     "выход в офис": r"(?:выход\w*|посещени\w*|присутстви\w*)\s+(?:в\s+)?офис\w*",
-    "в офисе": r"(?:в|из)\s+офисе|работа\s+в\s+офисе",
-    "офис": r"офис\w*|office",
+    "в офисе": r"(?:в|из)\s+офисе|работа\s+в\s+офисе|in\s+(?:the|our)\s+office",
+    "офис": r"офис\w*|office\w*",
     "on-site": r"on-?site|on\s+site|in-?office",
     "релокация": r"релокац\w*|relocation",
 }
+
+# Признаки удалённой работы (текст уже с «е» вместо «ё»).
+_REMOTE_MARKER = re.compile(
+    r"(?<!\w)(?:удален\w*|remote\w*|work(?:ing)?\s+from\s+home|wfh|дистанционн\w*)",
+    re.I,
+)
+# «не удалённо», «без удалёнки», «частично удалённо», «no remote» — это не удалённая работа.
+_REMOTE_NEGATION = re.compile(r"(?:^|\W)(?:не|без|нет|частично|no|not|non|partially|partly)[\s-]+$", re.I)
 
 # Признаки статьи, подборки или поста не от работодателя; ищутся в заголовке и начале текста.
 NOT_VACANCY_PHRASES: dict[str, str] = {
@@ -123,6 +135,22 @@ def phrase_hits(text: str, dictionary: dict[str, str]) -> dict[str, str]:
     return found
 
 
+def has_remote(text: str) -> bool:
+    """True if the text offers remote work anywhere; negated mentions do not count."""
+    normalized = normalize(text)
+    for match in _REMOTE_MARKER.finditer(normalized):
+        if not _REMOTE_NEGATION.search(normalized[max(0, match.start() - 20) : match.start()]):
+            return True
+    return False
+
+
+def office_only_hits(text: str) -> dict[str, str]:
+    """Office and hybrid phrases of a vacancy without any remote option; empty if remote is offered."""
+    if has_remote(text):
+        return {}
+    return phrase_hits(text, OFFICE_PHRASES)
+
+
 def head(title: str, description: str) -> str:
     return f"{title}\n{description[:HEAD_CHARS]}"
 
@@ -154,10 +182,11 @@ def rule_hit(title: str, description: str, rules: ReasonRules) -> str | None:
         return None
     text = f"{title}\n{description}"
     normalized = normalize(text)
-    for label in rules.office:
-        raw = OFFICE_PHRASES.get(label)
-        if raw and _pattern(raw).search(normalized):
-            return f"location:{label}"
+    if rules.office and not has_remote(normalized):
+        for label in rules.office:
+            raw = OFFICE_PHRASES.get(label)
+            if raw and _pattern(raw).search(normalized):
+                return f"location:{label}"
     if rules.experience_years and experience_years(normalized) >= rules.experience_years:
         return f"experience:{rules.experience_years}"
     if rules.degree_required and degree_requirement(text) is not None:
