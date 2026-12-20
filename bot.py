@@ -63,6 +63,7 @@ from vacancy_hunter.feedback import (
     accept_suggestion,
     apply_exclusion,
     assign_reason,
+    assign_reasons,
     decline_suggestion,
     exclusion_preview,
     grade_misses,
@@ -78,6 +79,13 @@ from vacancy_hunter.feedback import (
     undo_latest_junk,
 )
 from vacancy_hunter.filter_audit import filter_audit
+from vacancy_hunter.reason_feedback import (
+    accept_reason_suggestion,
+    decline_reason_suggestion,
+    reason_rules_command,
+    reason_views,
+    refresh_reason_suggestions,
+)
 from vacancy_hunter.health import build_health_report
 from vacancy_hunter.letter import compose_letter
 from vacancy_hunter.report import DOWNLOAD_PREFIX, FAVORITE_PREFIX, LABEL_PREFIX, relevance_label
@@ -94,6 +102,31 @@ EXPORT_DEFAULT_DAYS = 30
 EXPORT_MAX_DAYS = 3650
 LABEL_CODES = {"r": ("relevant", "Отмечено: релевантно"), "j": ("junk", "Отмечено: мусор")}
 REASON_PREFIX = "rsn:"
+# Выбор нескольких причин: rs2:t:<маска>:<код>:<карточка>, rs2:ok:<маска>:<карточка>, rs2:u:<карточка>.
+MULTI_REASON_PREFIX = "rs2:"
+REASON_SUGGEST_PREFIX = "rsg:"
+# Порядок задаёт бит причины в маске; новые коды добавлять только в конец.
+REASON_ORDER = ("g", "e", "r", "c", "x", "f", "s", "t", "d", "v", "h", "n")
+REASON_BUTTONS = {
+    "g": "🎓 Не тот грейд",
+    "e": "📉 Недостаточно опыта",
+    "r": "🏠 Не удалёнка",
+    "c": "🏢 Спам-компания/канал",
+    "x": "⚠️ Подозрительная вакансия",
+    "f": "🚫 Нежелательная сфера",
+    "s": "💸 Низкая зарплата",
+    "t": "🧰 Не мой стек",
+    "d": "🔁 Дубль/уже видел",
+    "v": "📰 Не вакансия",
+    "h": "🏫 Требуется высшее образование",
+    "n": "🤐 Без причины",
+}
+REASON_GROUPS = (
+    ("Уровень и опыт", (("g", "e"),)),
+    ("Формат работы", (("r",),)),
+    ("Компания", (("c",), ("x", "f"))),
+    ("Остальные", (("s", "t"), ("d", "v"), ("h",), ("n",))),
+)
 SUGGEST_PREFIX = "sg:"
 UNDO_PREFIX = "fbu:"
 RESET_PREFIX = "fbx:"
@@ -117,6 +150,7 @@ COMMANDS = (
     BotCommand(command="filter_audit", description="Точность и уникальные совпадения слов"),
     BotCommand(command="feedback_history", description="Последние оценки"),
     BotCommand(command="suggestions", description="Предложения по фильтрам"),
+    BotCommand(command="reason_rules", description="Правила из причин «мусора»"),
     BotCommand(command="overrides", description="Подмены настроек из оценок"),
     BotCommand(command="override_reset", description="Откатить подмену настройки"),
     BotCommand(command="settings", description="Настройки фильтра: порог лет для Senior"),
@@ -148,6 +182,7 @@ HELP_TEXT = (
     "/filter_audit [слово] — точность слов и уникальные совпадения\n"
     "/feedback_history [N] — последние оценки, N от 1 до 30\n"
     "/suggestions — предложения по фильтрам, применяются только после подтверждения\n"
+    "/reason_rules — правила из причин «мусора»; /reason_rules remove N — убрать правило\n"
     "/overrides — подмены настроек, принятые из предложений\n"
     "/override_reset КЛЮЧ — вернуть MIN_SALARY_RUB, PENALTY_SENIOR, EXCLUDED_GRADES_EXTRA или SENIOR_MIN_YEARS к config.py\n"
     "/settings — настройки фильтра; /settings senior_years N — с какого опыта в годах вакансия считается Senior\n"
@@ -161,7 +196,8 @@ HELP_TEXT = (
     "/list_channels — показать список каналов и находки за 7 дней\n"
     "\n"
     "Под карточкой: ⭐ — в избранное, 👍 Релевантно, 👎 Мусор.\n"
-    "После 👎 бот спрашивает причину. Причина только записывается: фильтр меняется из /suggestions."
+    "После 👎 можно отметить несколько причин и нажать «Готово». Причины только записываются: "
+    "после 3 отметок одной причины бот предложит правило, фильтр меняется только после «✅ Применить»."
 )
 
 dispatcher = Dispatcher()
@@ -347,7 +383,7 @@ async def label_card(query: CallbackQuery) -> None:
     await query.answer(reply)
     code, _, prefix = payload.partition(":")
     if code == "j" and reply == "Отмечено: мусор":
-        await _edit_markup(query, reason_keyboard(prefix))
+        await _edit_markup(query, multi_reason_keyboard(prefix, 0))
 
 
 def label_reply(payload: str, store: SeenStore | None = None) -> str:
@@ -580,6 +616,127 @@ def reason_keyboard(prefix: str) -> InlineKeyboardMarkup:
     )
 
 
+def reason_mask(codes) -> int:
+    return sum(1 << REASON_ORDER.index(code) for code in set(codes) if code in REASON_ORDER)
+
+
+def mask_codes(mask: int) -> list[str]:
+    return [code for index, code in enumerate(REASON_ORDER) if mask & (1 << index)]
+
+
+def multi_reason_keyboard(prefix: str, mask: int) -> InlineKeyboardMarkup:
+    """Reasons grouped by meaning; a tap toggles ✅, «Готово» saves all selected."""
+    selected = set(mask_codes(mask))
+
+    def button(code: str) -> InlineKeyboardButton:
+        text = REASON_BUTTONS[code]
+        if code in selected:
+            text = "✅ " + text.split(" ", 1)[1]
+        return InlineKeyboardButton(text=text, callback_data=f"{MULTI_REASON_PREFIX}t:{mask:x}:{code}:{prefix}")
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for title, lines in REASON_GROUPS:
+        rows.append([InlineKeyboardButton(text=f"— {title} —", callback_data=f"{MULTI_REASON_PREFIX}i")])
+        rows.extend([button(code) for code in line] for line in lines)
+    done = f"✔️ Готово ({len(selected)})" if selected else "✔️ Готово"
+    rows.append([InlineKeyboardButton(text=done, callback_data=f"{MULTI_REASON_PREFIX}ok:{mask:x}:{prefix}")])
+    rows.append([InlineKeyboardButton(text="↩️ Отменить оценку", callback_data=f"{MULTI_REASON_PREFIX}u:{prefix}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def multi_reason_reply(
+    payload: str, store: SeenStore | None = None
+) -> tuple[str, InlineKeyboardMarkup | None, list[dict]]:
+    """(answer, new keyboard or None, new suggestions) for a rs2: callback payload."""
+    action, _, rest = payload.partition(":")
+    if action == "i":
+        return "Выберите причины ниже и нажмите «Готово».", None, []
+    if action == "u":
+        text = undo_latest_junk(store or SeenStore(), rest)
+        return text, (card_actions_keyboard(rest) if text == "Оценка отменена." else None), []
+    raw_mask, _, rest = rest.partition(":")
+    try:
+        mask = int(raw_mask, 16)
+    except ValueError:
+        return "Кнопка устарела.", None, []
+    if action == "t":
+        code, _, prefix = rest.partition(":")
+        if code not in REASON_ORDER or not prefix:
+            return "Неизвестная причина.", None, []
+        mask ^= 1 << REASON_ORDER.index(code)
+        name = REASON_BUTTONS[code].split(" ", 1)[1]
+        state = "отмечено" if mask & (1 << REASON_ORDER.index(code)) else "снято"
+        return f"{name}: {state}", multi_reason_keyboard(prefix, mask), []
+    if action == "ok":
+        prefix = rest
+        if not mask:
+            return "Выберите хотя бы одну причину.", None, []
+        store = store or SeenStore()
+        text = assign_reasons(store, prefix, mask_codes(mask))
+        if not text.startswith("Причины сохранены"):
+            return text, None, []
+        created = refresh_reason_suggestions(store)
+        return text, card_actions_keyboard(prefix), created
+    return "Кнопка устарела.", None, []
+
+
+@dispatcher.callback_query(F.data.startswith(MULTI_REASON_PREFIX))
+async def multi_reason_card(query: CallbackQuery) -> None:
+    if not _is_owner_query(query):
+        await query.answer("Доступно только владельцу.", show_alert=True)
+        return
+    payload = (query.data or "")[len(MULTI_REASON_PREFIX) :]
+    text, keyboard, created = await asyncio.to_thread(multi_reason_reply, payload)
+    await query.answer(text[:200])
+    if keyboard is not None:
+        await _edit_markup(query, keyboard)
+    if created and query.message is not None:
+        views = await asyncio.to_thread(reason_views, SeenStore())
+        new_ids = {item["id"] for item in created}
+        for view in views:
+            if view["id"] in new_ids:
+                await answer_with_retry(query.message, view["text"], reply_markup=reason_suggestion_keyboard(view["id"]))
+                await asyncio.sleep(SEND_PAUSE_SECONDS)
+
+
+def reason_suggestion_keyboard(suggestion_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Применить", callback_data=f"{REASON_SUGGEST_PREFIX}a:{suggestion_id}"),
+                InlineKeyboardButton(text="❌ Отклонить", callback_data=f"{REASON_SUGGEST_PREFIX}d:{suggestion_id}"),
+            ]
+        ]
+    )
+
+
+@dispatcher.callback_query(F.data.startswith(REASON_SUGGEST_PREFIX))
+async def reason_suggestion_card(query: CallbackQuery) -> None:
+    if not _is_owner_query(query):
+        await query.answer("Доступно только владельцу.", show_alert=True)
+        return
+    action, _, raw = (query.data or "")[len(REASON_SUGGEST_PREFIX) :].partition(":")
+    if action not in {"a", "d"} or not raw.isdigit():
+        await query.answer("Предложение не найдено.")
+        return
+    handler = accept_reason_suggestion if action == "a" else decline_reason_suggestion
+    text = await asyncio.to_thread(handler, SeenStore(), int(raw))
+    await query.answer(text[:200])
+    if query.message is not None:
+        try:
+            await query.message.edit_text(text)
+        except TelegramBadRequest:
+            logger.info("Сообщение предложения не обновилось")
+
+
+@dispatcher.message(Command("reason_rules"))
+async def reason_rules_handler(message: Message) -> None:
+    if await _deny(message):
+        return
+    text = await asyncio.to_thread(reason_rules_command, SeenStore(), _command_argument(message.text))
+    await message.answer(text)
+
+
 def card_actions_keyboard(prefix: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -650,21 +807,27 @@ async def suggestions_command(message: Message) -> None:
     if await _deny(message):
         return
     views = await asyncio.to_thread(pending_views, SeenStore())
-    if not views:
+    reason_items = await asyncio.to_thread(reason_views, SeenStore())
+    if not views and not reason_items:
         await message.answer("Предложений нет.")
         return
-    for index, view in enumerate(views):
+    cards = [(view["text"], suggestion_keyboard(view["id"])) for view in views]
+    cards += [(view["text"], reason_suggestion_keyboard(view["id"])) for view in reason_items]
+    for index, (text, keyboard) in enumerate(cards):
         if index:
             await asyncio.sleep(SEND_PAUSE_SECONDS)
-        keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="✅ Применить", callback_data=f"{SUGGEST_PREFIX}a:{view['id']}"),
-                    InlineKeyboardButton(text="❌ Отклонить", callback_data=f"{SUGGEST_PREFIX}d:{view['id']}"),
-                ]
+        await answer_with_retry(message, text, reply_markup=keyboard)
+
+
+def suggestion_keyboard(suggestion_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Применить", callback_data=f"{SUGGEST_PREFIX}a:{suggestion_id}"),
+                InlineKeyboardButton(text="❌ Отклонить", callback_data=f"{SUGGEST_PREFIX}d:{suggestion_id}"),
             ]
-        )
-        await answer_with_retry(message, view["text"], reply_markup=keyboard)
+        ]
+    )
 
 
 @dispatcher.callback_query(F.data.startswith(SUGGEST_PREFIX))

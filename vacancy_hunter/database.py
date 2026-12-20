@@ -116,6 +116,38 @@ _ARCHIVE_TABLES = (
         decided_at TEXT
     )
     """,
+    # Несколько причин у одной оценки. Старые оценки хранят одну причину в feedback_events.reason.
+    """
+    CREATE TABLE IF NOT EXISTS feedback_event_reasons (
+        event_id INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (event_id, reason)
+    )
+    """,
+    # Предложения из новых причин: одно предложение — одна фраза (term) одного вида правила.
+    """
+    CREATE TABLE IF NOT EXISTS reason_suggestions (
+        id INTEGER PRIMARY KEY,
+        reason TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        term TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        evidence TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'declined', 'reverted')),
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS reason_rules (
+        kind TEXT NOT NULL,
+        term TEXT NOT NULL,
+        suggestion_id INTEGER,
+        applied_at TEXT NOT NULL,
+        PRIMARY KEY (kind, term)
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS vacancy_outbox (
         content_hash TEXT PRIMARY KEY,
@@ -710,7 +742,7 @@ class SeenStore:
     def feedback_event(self, event_id: int) -> dict | None:
         with self._connect() as connection:
             row = connection.execute("SELECT * FROM feedback_events WHERE id = ?", (event_id,)).fetchone()
-        return dict(row) if row is not None else None
+        return self._with_reasons([dict(row)])[0] if row is not None else None
 
     def feedback_since(self, since_iso: str) -> list[dict]:
         with self._connect() as connection:
@@ -718,7 +750,7 @@ class SeenStore:
                 "SELECT * FROM feedback_events WHERE created_at >= ? ORDER BY id",
                 (since_iso,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return self._with_reasons([dict(row) for row in rows])
 
     def feedback_recent(self, limit: int) -> list[dict]:
         with self._connect() as connection:
@@ -726,7 +758,15 @@ class SeenStore:
                 "SELECT * FROM feedback_events ORDER BY id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return self._with_reasons([dict(row) for row in rows])
+
+    def _with_reasons(self, events: list[dict]) -> list[dict]:
+        """Adds event["reasons"]: multi-reason rows, or the single legacy reason for older marks."""
+        found = self.event_reason_map([int(event["id"]) for event in events])
+        for event in events:
+            legacy = [str(event["reason"])] if event.get("reason") else []
+            event["reasons"] = found.get(int(event["id"]), legacy)
+        return events
 
     def latest_junk_without_reason(self, digest: str) -> dict | None:
         with self._connect() as connection:
@@ -766,6 +806,98 @@ class SeenStore:
     def set_event_reason(self, event_id: int, reason: str) -> None:
         with self._connect() as connection:
             connection.execute("UPDATE feedback_events SET reason = ? WHERE id = ?", (reason, event_id))
+
+    def set_event_reasons(self, event_id: int, reasons: list[str], created_at: str) -> None:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM feedback_event_reasons WHERE event_id = ?", (event_id,))
+            connection.executemany(
+                "INSERT INTO feedback_event_reasons (event_id, reason, created_at) VALUES (?, ?, ?)",
+                [(event_id, reason, created_at) for reason in reasons],
+            )
+
+    def event_reason_map(self, event_ids: list[int]) -> dict[int, list[str]]:
+        """Multi-reason rows by event id; events without rows are absent from the result."""
+        result: dict[int, list[str]] = {}
+        if not event_ids:
+            return result
+        with self._connect() as connection:
+            for start in range(0, len(event_ids), 500):
+                chunk = event_ids[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
+                rows = connection.execute(
+                    f"SELECT event_id, reason FROM feedback_event_reasons WHERE event_id IN ({marks}) ORDER BY rowid",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    result.setdefault(int(row[0]), []).append(str(row[1]))
+        return result
+
+    def insert_reason_suggestion(
+        self, *, reason: str, kind: str, term: str, payload: str, evidence: str, created_at: str
+    ) -> int:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO reason_suggestions (reason, kind, term, payload, evidence, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (reason, kind, term, payload, evidence, created_at),
+            )
+            return int(cursor.lastrowid)
+
+    def reason_suggestion(self, suggestion_id: int) -> dict | None:
+        with self._connect() as connection:
+            row = connection.execute("SELECT * FROM reason_suggestions WHERE id = ?", (suggestion_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def reason_suggestion_statuses(self, kind: str, term: str) -> set[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT status FROM reason_suggestions WHERE kind = ? AND term = ?", (kind, term)
+            ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def pending_reason_suggestions(self) -> list[dict]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM reason_suggestions WHERE status = 'pending' ORDER BY id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_reason_suggestion(self, suggestion_id: int, *, payload: str, evidence: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE reason_suggestions SET payload = ?, evidence = ? WHERE id = ? AND status = 'pending'",
+                (payload, evidence, suggestion_id),
+            )
+
+    def set_reason_suggestion_status(self, suggestion_id: int, status: str, decided_at: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE reason_suggestions SET status = ?, decided_at = ? WHERE id = ?",
+                (status, decided_at, suggestion_id),
+            )
+
+    def add_reason_rule(self, kind: str, term: str, suggestion_id: int | None, applied_at: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO reason_rules (kind, term, suggestion_id, applied_at) VALUES (?, ?, ?, ?)
+                ON CONFLICT(kind, term) DO NOTHING
+                """,
+                (kind, term, suggestion_id, applied_at),
+            )
+
+    def delete_reason_rule(self, kind: str, term: str) -> bool:
+        with self._connect() as connection:
+            return connection.execute(
+                "DELETE FROM reason_rules WHERE kind = ? AND term = ?", (kind, term)
+            ).rowcount == 1
+
+    def reason_rule_rows(self) -> list[dict]:
+        with self._connect() as connection:
+            rows = connection.execute("SELECT * FROM reason_rules ORDER BY kind, term").fetchall()
+        return [dict(row) for row in rows]
 
     def mark_feedback_undone(self, event_id: int, undone_at: str) -> bool:
         with self._connect() as connection:
@@ -875,6 +1007,11 @@ class SeenStore:
             events = connection.execute("DELETE FROM feedback_events").rowcount
             suggestions = connection.execute(
                 "DELETE FROM feedback_suggestions WHERE status != 'accepted'"
+            ).rowcount
+            connection.execute("DELETE FROM feedback_event_reasons")
+            # Отклонённые предложения из причин остаются: владелец решил больше их не видеть.
+            suggestions += connection.execute(
+                "DELETE FROM reason_suggestions WHERE status = 'pending'"
             ).rowcount
         return events, suggestions
 

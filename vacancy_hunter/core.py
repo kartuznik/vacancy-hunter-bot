@@ -30,6 +30,7 @@ from config import (
 )
 from vacancy_hunter.database import OUTBOX_GIVE_UP_ATTEMPTS, SeenStore, default_db_path, title_key
 from vacancy_hunter.filter_and_score import position_grade, score_text
+from vacancy_hunter.reason_rules import EMPTY_RULES, ReasonRules, rule_hit
 from vacancy_hunter.heartbeat import utc_now, write_json_atomic
 from vacancy_hunter.rejection_history import record_rejections
 from vacancy_hunter.salary import parse_salary, salary_below_minimum
@@ -93,6 +94,7 @@ class GateSettings(NamedTuple):
     penalty_senior: int
     excluded_grades: tuple[str, ...]
     senior_min_years: int = SENIOR_MIN_YEARS
+    reason_rules: ReasonRules = EMPTY_RULES
 
 
 def default_gates() -> GateSettings:
@@ -671,6 +673,9 @@ def evaluate(
     salary = parse_salary(item)
     if salary_below_minimum(salary, gates.min_salary_rub):
         return reject("salary")
+    owner_rule = rule_hit(title, item.get("description") or "", gates.reason_rules)
+    if owner_rule:
+        return reject(owner_rule)
     text = "\n".join(
         part for part in (title, item.get("description") or "", item.get("salary") or "") if part
     )
@@ -740,9 +745,19 @@ def write_digest(
 
 
 def _suggestion_text(store: SeenStore) -> str:
-    from vacancy_hunter.feedback import format_created, refresh_suggestions
+    from vacancy_hunter.feedback import format_created, forecast_line, refresh_suggestions
+    from vacancy_hunter.reason_feedback import refresh_reason_suggestions, rule_label
 
-    return format_created(store, refresh_suggestions(store))
+    text = format_created(store, refresh_suggestions(store))
+    created = refresh_reason_suggestions(store)
+    if created:
+        lines = [f"Новые предложения из причин «мусора»: {len(created)}. Подтверждение: /suggestions"]
+        lines.extend(
+            f"• {rule_label(item['kind'], item['term'])}. {forecast_line(item['junk'], item['relevant'])}"
+            for item in created
+        )
+        text = "\n".join(part for part in (text, "\n".join(lines)) if part)
+    return text
 
 
 def notify_owner(text: str) -> None:

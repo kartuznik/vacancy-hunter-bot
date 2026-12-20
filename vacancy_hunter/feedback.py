@@ -16,6 +16,7 @@ from config import MIN_SALARY_RUB, PENALTY_SENIOR, SENIOR_MIN_YEARS
 from vacancy_hunter.core import GateSettings, default_gates, evaluate
 from vacancy_hunter.database import SeenStore, content_hash
 from vacancy_hunter.filter_and_score import excluded_grade, position_grade, senior_penalty
+from vacancy_hunter.reason_rules import rules_from_rows
 from vacancy_hunter.salary import parse_salary
 from vacancy_hunter.telegram_heading import telegram_heading
 
@@ -50,7 +51,15 @@ REASONS = {
     "t": "не мой стек",
     "d": "дубль или уже видел",
     "n": "без причины",
+    "e": "недостаточно опыта",
+    "r": "не удалёнка",
+    "x": "подозрительная вакансия",
+    "f": "нежелательная сфера",
+    "v": "не вакансия",
+    "h": "требуется высшее образование",
 }
+# Причины, которые помещаются в старую колонку feedback_events.reason (CHECK в схеме).
+LEGACY_REASONS = ("c", "s", "g", "t", "d", "n")
 VERDICT_LABELS = {"relevant": "релевантно", "junk": "мусор", "favorite": "избранное"}
 POSITIVE = frozenset({"relevant", "favorite"})
 STOP_WORDS = frozenset(
@@ -125,9 +134,47 @@ def assign_reason(store: SeenStore, prefix: str, code: str, *, now: datetime | N
             return "Карточка не найдена в базе."
     else:
         event_id = int(event["id"])
-    store.set_event_reason(event_id, code)
+    if code in LEGACY_REASONS:
+        store.set_event_reason(event_id, code)
+    store.set_event_reasons(event_id, [code], _stamp(now))
     store.set_label(digest, "junk")
     return f"Причина сохранена: {REASONS[code]}."
+
+
+def assign_reasons(store: SeenStore, prefix: str, codes: list[str], *, now: datetime | None = None) -> str:
+    """Saves every selected reason for the card's latest «мусор» mark (creates the mark if needed)."""
+    chosen = [code for code in dict.fromkeys(codes) if code in REASONS]
+    if len(chosen) > 1:
+        chosen = [code for code in chosen if code != "n"]
+    if not chosen:
+        return "Выберите хотя бы одну причину."
+    digest = store.resolve_hash(prefix)
+    if digest is None:
+        return "Карточка не найдена в базе."
+    event = store.latest_active_junk(digest)
+    if event is None:
+        event_id = record_verdict(store, digest, "junk", now=now)
+        if event_id is None:
+            return "Карточка не найдена в базе."
+    else:
+        event_id = int(event["id"])
+    legacy = next((code for code in chosen if code in LEGACY_REASONS), None)
+    if legacy is not None:
+        store.set_event_reason(event_id, legacy)
+    store.set_event_reasons(event_id, chosen, _stamp(now))
+    store.set_label(digest, "junk")
+    return "Причины сохранены: " + ", ".join(REASONS[code] for code in chosen) + "."
+
+
+def event_codes(event: dict) -> list[str]:
+    """Reasons of a feedback event: multi-reason rows or the single legacy reason."""
+    if "reasons" in event:
+        return list(event["reasons"])
+    return [str(event["reason"])] if event.get("reason") else []
+
+
+def has_reason(event: dict, code: str) -> bool:
+    return event["verdict"] == "junk" and code in event_codes(event)
 
 
 def undo_latest_junk(store: SeenStore, prefix: str, *, now: datetime | None = None) -> str:
@@ -165,7 +212,7 @@ def effective_gates(store: SeenStore | None) -> GateSettings:
     extra = _safe_extra(_extra_grades(extra_row["value"]) if extra_row else ())
     grades = tuple(dict.fromkeys([*base.excluded_grades, *extra]))
     years = _bounded_int(rows.get("SENIOR_MIN_YEARS"), SENIOR_YEARS_FLOOR, SENIOR_YEARS_CEILING, base.senior_min_years)
-    return GateSettings(salary, penalty, grades, years)
+    return GateSettings(salary, penalty, grades, years, rules_from_rows(store.reason_rule_rows()))
 
 
 def refresh_suggestions(store: SeenStore, *, now: datetime | None = None) -> list[dict]:
@@ -221,18 +268,54 @@ def pending_views(store: SeenStore, *, now: datetime | None = None) -> list[dict
     for row in store.pending_suggestions():
         payload = json.loads(row["payload"])
         evidence = json.loads(row["evidence"])
-        delta = archive_delta(store, Proposal(str(row["kind"]), payload, evidence))
+        proposal = Proposal(str(row["kind"]), payload, evidence)
+        delta = archive_delta(store, proposal)
+        gates, patterns = _with_proposal(effective_gates(store), store.blacklist_patterns(), proposal)
+        junk, relevant = vote_forecast(store, gates, patterns)
         views.append(
             {
                 "id": int(row["id"]),
                 "text": (
                     f"{describe(str(row['kind']), payload)}\n"
                     f"Свидетельств: {len(evidence)} за {WINDOW_DAYS} дней.\n"
+                    f"{forecast_line(junk, relevant)}\n"
                     f"В текущем архиве отсеет ещё {delta} карточек."
                 ),
             }
         )
     return views
+
+
+def forecast_line(junk: int, relevant: int) -> str:
+    return f"Затронет прошлые оценки: мусор {junk}, релевантно {relevant}."
+
+
+def vote_forecast(store: SeenStore, gates: GateSettings, patterns: list[str]) -> tuple[int, int]:
+    """Rated cards the filter passes now but would reject after the change: (junk, relevant)."""
+    current_gates = effective_gates(store)
+    current_patterns = store.blacklist_patterns()
+    latest: dict[str, dict] = {}
+    for event in store.feedback_since(""):
+        if event["undone_at"] or event["verdict"] not in {"junk", *POSITIVE}:
+            continue
+        latest[str(event["content_hash"])] = event
+    junk = relevant = 0
+    for digest, event in latest.items():
+        card = store.card_snapshot(digest)
+        if card is None:
+            continue
+        item = archive_item(card)
+        before, _ = evaluate(item, current_patterns, current_gates)
+        if before == "reject":
+            continue
+        after, _ = evaluate(item, patterns, gates)
+        if after != "reject":
+            continue
+        if event["verdict"] == "junk":
+            junk += 1
+        else:
+            relevant += 1
+    return junk, relevant
 
 
 def feedback_report(store: SeenStore, *, now: datetime | None = None) -> str:
@@ -246,8 +329,8 @@ def feedback_report(store: SeenStore, *, now: datetime | None = None) -> str:
         counts[str(event["verdict"])] = counts.get(str(event["verdict"]), 0) + 1
         if event["verdict"] != "junk":
             continue
-        if event["reason"]:
-            reasons[str(event["reason"])] = reasons.get(str(event["reason"]), 0) + 1
+        for code in event_codes(event):
+            reasons[code] = reasons.get(code, 0) + 1
         source = _source_name(event)
         if source:
             sources[source] = sources.get(source, 0) + 1
@@ -283,7 +366,8 @@ def feedback_history(store: SeenStore, limit: int) -> tuple[str, list[int]]:
     for event in rows:
         when = _aware(str(event["created_at"])).astimezone()
         verdict = VERDICT_LABELS.get(str(event["verdict"]), str(event["verdict"]))
-        reason = f", {REASONS[event['reason']]}" if event["reason"] in REASONS else ""
+        names = [REASONS[code] for code in event_codes(event) if code in REASONS]
+        reason = f", {', '.join(names)}" if names else ""
         mark = "отменено, " if event["undone_at"] else ""
         title = " ".join(str(event["title"] or "").split()) or "без названия"
         lines.append(f"#{event['id']} {when:%d.%m %H:%M} — {mark}{verdict}{reason} — {title}")
@@ -541,7 +625,7 @@ def grade_misses(store: SeenStore, *, now: datetime | None = None) -> str:
     for event in store.feedback_since(since):
         if not event["undone_at"]:
             latest[str(event["content_hash"])] = event
-    marked = [event for event in latest.values() if event["verdict"] == "junk" and event["reason"] == "g"]
+    marked = [event for event in latest.values() if has_reason(event, "g")]
     if not marked:
         return f"За {GRADE_MISSES_DAYS} дней отметок «🎓 Не тот грейд» нет."
     misses = []
@@ -610,7 +694,7 @@ def _blacklist_proposals(votes: list[dict]) -> list[Proposal]:
         grouped.setdefault(target[1], []).append(event)
     proposals = []
     for events in grouped.values():
-        spam = [event for event in events if event["verdict"] == "junk" and event["reason"] == "c"]
+        spam = [event for event in events if has_reason(event, "c")]
         if len(spam) < COMPANY_VOTES or _has_positive(events) or not _ratio_ok(events):
             continue
         name = _spelling(spam)
@@ -635,7 +719,7 @@ def _already_blocked(pattern: str, listed: list[str]) -> bool:
 def channel_only_spam(votes: list[dict]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for event in votes:
-        if event["verdict"] != "junk" or event["reason"] != "c" or _fold(str(event.get("company") or "")):
+        if not has_reason(event, "c") or _fold(str(event.get("company") or "")):
             continue
         channel = " ".join(str(event.get("channel_name") or "").split())
         if channel:
@@ -649,7 +733,7 @@ def _salary_proposal(votes: list[dict], gates: GateSettings) -> Proposal | None:
     lows = [
         event
         for event in votes
-        if event["verdict"] == "junk" and event["reason"] == "s" and event["salary_ceiling"] is not None
+        if has_reason(event, "s") and event["salary_ceiling"] is not None
     ]
     if len(lows) < SALARY_VOTES:
         return None
@@ -665,7 +749,7 @@ def _salary_proposal(votes: list[dict], gates: GateSettings) -> Proposal | None:
 
 def _grade_proposals(votes: list[dict], gates: GateSettings) -> list[Proposal]:
     existing = {item.casefold() for item in gates.excluded_grades}
-    wrong = [event for event in votes if event["verdict"] == "junk" and event["reason"] == "g" and not _senior(event)]
+    wrong = [event for event in votes if has_reason(event, "g") and not _senior(event)]
     proposals = []
     for word in GRADE_DICTIONARY:
         if word.casefold() in existing:
