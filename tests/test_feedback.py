@@ -126,17 +126,17 @@ def test_two_companies_propose_full_name_and_wait_for_accept(tmp_path):
     _vote(store, url="https://t.me/job_python/1", company="Acme Studio")
     _vote(store, url="https://t.me/job_python/2", company="acme studio")
     created = refresh_suggestions(store, now=NOW)
-    assert [item["payload"]["pattern"] for item in created] == ["Acme Studio"]
+    assert [item["payload"]["pattern"] for item in created] == ["company:Acme Studio"]
     assert store.blacklist_patterns() == []
     suggestion_id = created[0]["id"]
     assert "Блэклист" in pending_views(store, now=NOW)[0]["text"]
     assert accept_suggestion(store, suggestion_id, now=NOW).startswith("Применено")
-    assert store.blacklist_patterns() == ["Acme Studio"]
+    assert store.blacklist_patterns() == ["company:Acme Studio"]
     with sqlite3.connect(store.path) as connection:
         assert connection.execute("SELECT suggestion_id FROM blacklist").fetchone()[0] == suggestion_id
     assert evaluate(_card(company="Acme Studio"), store.blacklist_patterns(), effective_gates(store))[0] == "reject"
-    assert store.blacklist_remove("Acme Studio") is True
-    assert refresh_suggestions(store, now=NOW)[0]["payload"]["pattern"] == "Acme Studio"
+    assert store.blacklist_remove("company:Acme Studio") is True
+    assert refresh_suggestions(store, now=NOW)[0]["payload"]["pattern"] == "company:Acme Studio"
 
 
 def test_archive_shows_how_many_cards_a_blacklist_would_drop(tmp_path):
@@ -149,20 +149,21 @@ def test_archive_shows_how_many_cards_a_blacklist_would_drop(tmp_path):
     assert archive_delta(store, Proposal("blacklist", created[0]["payload"], created[0]["evidence"])) == 1
 
 
-def test_channel_needs_three_votes_and_positive_blocks(tmp_path):
+def test_channel_only_spam_is_reported_not_proposed(tmp_path):
     store = _store(tmp_path)
-    _vote(store, url="https://t.me/spam_jobs/1", channel="spam_jobs", company="")
-    _vote(store, url="https://t.me/spam_jobs/2", channel="spam_jobs", company="")
+    for index in range(1, 5):
+        _vote(store, url=f"https://t.me/spam_jobs/{index}", channel="spam_jobs", company="")
     assert refresh_suggestions(store, now=NOW) == []
-    _vote(store, url="https://t.me/spam_jobs/3", channel="spam_jobs", company="")
-    assert refresh_suggestions(store, now=NOW)[0]["payload"]["pattern"] == "spam_jobs"
-    decline_suggestion(store, store.pending_suggestions()[0]["id"], now=NOW)
+    report = feedback_report(store, now=NOW)
+    assert "канал spam_jobs — 4" in report and "/exclude_channel spam_jobs" in report
 
-    other = SeenStore(tmp_path / "positive.db")
-    _vote(other, url="https://t.me/spam_jobs/1", channel="spam_jobs", company="")
-    _vote(other, url="https://t.me/spam_jobs/2", channel="spam_jobs", company="")
-    _vote(other, url="https://t.me/spam_jobs/3", channel="spam_jobs", company="", verdict="relevant", reason=None)
-    assert refresh_suggestions(other, now=NOW) == []
+
+def test_legacy_plain_pattern_suppresses_company_proposal(tmp_path):
+    store = _store(tmp_path)
+    store.blacklist_add("Acme")
+    _vote(store, url="https://t.me/a/1", company="Acme Studio")
+    _vote(store, url="https://t.me/a/2", company="Acme Studio")
+    assert refresh_suggestions(store, now=NOW) == []
 
 
 def test_short_and_generic_names_are_not_proposed(tmp_path):
@@ -219,38 +220,38 @@ def test_out_of_range_override_is_ignored(tmp_path):
     assert effective_gates(store).min_salary_rub == 80_000
 
 
-def test_senior_penalty_steps_and_likes_block_it(tmp_path):
+def test_grade_votes_no_longer_raise_senior_penalty(tmp_path):
     store = _store(tmp_path)
-    for index in range(3):
+    for index in range(5):
         _vote(store, url=f"https://t.me/a/{index}", reason="g", title="Senior Python Developer")
-    created = refresh_suggestions(store, now=NOW)
-    assert created[0]["payload"] == {"value": 40}
-    accept_suggestion(store, created[0]["id"], now=NOW)
+    assert refresh_suggestions(store, now=NOW) == []
+    assert effective_gates(store).penalty_senior == 30
     item = _card(title="Senior Python Developer")
-    before = evaluate(item, gates=GateSettings(80_000, 30, GRADES))[1]["score"]
-    after = evaluate(item, gates=effective_gates(store))[1]["score"]
-    assert before - after == 10
+    assert evaluate(item, gates=GateSettings(80_000, 30, GRADES)) == ("reject", None)
 
-    liked = SeenStore(tmp_path / "liked.db")
-    for index in range(3):
-        _vote(liked, url=f"https://t.me/a/{index}", reason="g", title="Senior Python Developer")
-    for index in range(3):
-        _vote(liked, url=f"https://t.me/b/{index}", verdict="relevant", reason=None, title="Senior Python Developer")
-    assert refresh_suggestions(liked, now=NOW) == []
+
+def test_legacy_senior_suggestion_still_applies_and_resets(tmp_path):
+    store = _store(tmp_path)
+    suggestion_id = store.insert_suggestion(
+        kind="penalty_senior", payload='{"value":40}', evidence="[1,2,3]", created_at=NOW.isoformat()
+    )
+    assert accept_suggestion(store, suggestion_id, now=NOW).startswith("Применено")
+    assert effective_gates(store).penalty_senior == 40
+    assert reset_override(store, "PENALTY_SENIOR", now=NOW).startswith("PENALTY_SENIOR")
 
 
 def test_grade_dictionary_needs_two_cards_and_ignores_staffing(tmp_path):
     store = _store(tmp_path)
-    _vote(store, url="https://t.me/a/1", reason="g", title="Python Architect")
+    _vote(store, url="https://t.me/a/1", reason="g", title="Staff Python Engineer")
     assert refresh_suggestions(store, now=NOW) == []
-    _vote(store, url="https://t.me/a/2", reason="g", title="Python Architect")
+    _vote(store, url="https://t.me/a/2", reason="g", title="Staff Python Engineer")
     created = refresh_suggestions(store, now=NOW)
-    assert created[0]["payload"] == {"word": "architect"}
-    store.remember_card(_card(title="Python Architect", url="https://t.me/job_python/5"), None)
-    assert archive_delta(store, Proposal("excluded_grade", {"word": "architect"}, created[0]["evidence"])) == 1
+    assert created[0]["payload"] == {"word": "staff"}
+    store.remember_card(_card(title="Staff Python Engineer", url="https://t.me/job_python/5"), None)
+    assert archive_delta(store, Proposal("excluded_grade", {"word": "staff"}, created[0]["evidence"])) == 1
     accept_suggestion(store, created[0]["id"], now=NOW)
-    assert evaluate(_card(title="Python Architect"), gates=effective_gates(store))[0] == "reject"
-    assert "architect" in effective_gates(store).excluded_grades
+    assert evaluate(_card(title="Staff Python Engineer"), gates=effective_gates(store))[0] == "reject"
+    assert "staff" in effective_gates(store).excluded_grades
 
     staffing = SeenStore(tmp_path / "staff.db")
     _vote(staffing, url="https://t.me/a/1", reason="g", title="Python staffing")
@@ -268,14 +269,14 @@ def test_decline_holds_until_evidence_doubles(tmp_path):
     assert refresh_suggestions(store, now=NOW) == []
     _vote(store, url="https://t.me/a/3", company="Acme Studio")
     _vote(store, url="https://t.me/a/4", company="Acme Studio")
-    assert refresh_suggestions(store, now=NOW)[0]["payload"]["pattern"] == "Acme Studio"
+    assert refresh_suggestions(store, now=NOW)[0]["payload"]["pattern"] == "company:Acme Studio"
 
 
 def test_old_decline_does_not_block_fresh_votes(tmp_path):
     store = _store(tmp_path)
     store.insert_suggestion(
         kind="blacklist",
-        payload=json.dumps({"pattern": "Acme Studio"}, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        payload=json.dumps({"pattern": "company:Acme Studio"}, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
         evidence="[1,2]",
         created_at=(NOW - timedelta(days=40)).isoformat(),
     )
@@ -340,7 +341,7 @@ def test_report_history_and_reset_keep_applied_changes(tmp_path):
     assert active
     assert reset_journal(store).startswith("Журнал очищен")
     assert store.feedback_recent(10) == []
-    assert store.blacklist_patterns() == ["Acme Studio"]
+    assert store.blacklist_patterns() == ["company:Acme Studio"]
     assert store.suggestion(suggestion_id)["status"] == "accepted"
 
 

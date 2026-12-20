@@ -150,7 +150,9 @@ def test_get_job_only_for_teasers_passing_filter(monkeypatch) -> None:
 
 def test_senior_from_get_job_is_dropped(monkeypatch) -> None:
     _install(monkeypatch, [_Response(payload=_search(TEASER)), _Response(payload=_job("SENIOR"))])
-    assert fetch_rvc() == []
+    collected = {"rvc": fetch_rvc()}
+    assert core.apply_filter(collected, annotate=True) == ([], 1, [])
+    assert collected["rvc"][0]["rejection_reason"] == "grade:senior"
 
 
 def test_failed_get_job_keeps_teaser(monkeypatch) -> None:

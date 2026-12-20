@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from datetime import datetime
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
 
 from config import USER_AGENT
+from vacancy_hunter.telegram_heading import telegram_heading
 
 logger = logging.getLogger(__name__)
 
@@ -87,32 +90,73 @@ def _parse_message(channel: str, message) -> dict | None:
     time_node = message.select_one("time")
     if time_node is not None:
         published_at = _parse_time(time_node.get("datetime"))
-    title = _title_from_text(text)
+    title, company = telegram_heading(text)
+    links = [((a.get("href") or "").strip(), a.get_text(" ", strip=True)) for a in text_node.select("a[href]")]
     return {
         "source": "telegram",
         "source_type": "telegram",
         "channel_name": channel,
-        "company": "",
+        "company": company,
         "id": (message.get("data-post") or "").strip(),
         "title": title[:180],
         "url": url,
+        "vacancy_url": vacancy_link(links),
         "salary": "",
         "description": text,
         "published_at": published_at,
     }
 
 
-def _title_from_text(text: str) -> str:
-    for line in text.splitlines():
-        cleaned = line.strip()
-        letters = [char for char in cleaned if char.isalpha()]
-        if len(letters) < 4:
+_SKIP_HOSTS = (
+    "t.me", "telegram.me", "telegram.org", "telegram.dog", "youtube.com", "youtu.be", "vk.com", "vk.ru",
+    "instagram.com", "facebook.com", "twitter.com", "x.com", "dzen.ru", "boosty.to", "tenchat.ru",
+)
+_BOARDS = (
+    "hh.ru", "career.habr.com", "getmatch.ru", "geekjob.ru", "superjob.ru", "rabota.ru", "trudvsem.ru",
+    "careers.", "jobs.", "career.", "linkedin.com", "djinni.co", "remocate.app", "finder.work",
+    "huntflow.io", "teamtailor.com", "lever.co", "greenhouse.io", "workable.com", "ashbyhq.com",
+)
+_JOB_PATH = re.compile(r"vacanc|vakans|/jobs?(?:/|$)|career|position|apply|/forms?/|/job-|вакан", re.I)
+_APPLY_TEXT = re.compile(r"откликн|отклик|apply|вакансия|подробнее|описание|резюме", re.I)
+_TRACKING = re.compile(r"^(?:utm_\w*|fbclid|gclid|yclid|ysclid|_openstat|ref|referrer|from|source|hhtmfrom\w*)$", re.I)
+
+
+def vacancy_link(links: list[tuple[str, str]]) -> str:
+    """Best link to the job itself: a job board first, then a careers page or an «Откликнуться» link."""
+    best: tuple[int, int, str] | None = None
+    for position, (href, text) in enumerate(links):
+        clean = clean_vacancy_url(href)
+        if not clean:
             continue
-        if cleaned.startswith("#") and " " not in cleaned:
+        parts = urlsplit(clean)
+        host = parts.netloc
+        if any(host == board or host.endswith("." + board) or host.startswith(board) for board in _BOARDS):
+            rank = 0
+        elif _JOB_PATH.search(parts.path) or _APPLY_TEXT.search(text or ""):
+            rank = 1
+        else:
             continue
-        return cleaned[:180]
-    compact = " ".join(text.split())
-    return compact[:180]
+        if best is None or (rank, position) < best[:2]:
+            best = (rank, position, clean)
+    return best[2] if best else ""
+
+
+def clean_vacancy_url(href: str) -> str:
+    if not href.lower().startswith(("http://", "https://")):
+        return ""
+    try:
+        parts = urlsplit(href)
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").lower().removeprefix("www.")
+    if not host or any(host == skip or host.endswith("." + skip) for skip in _SKIP_HOSTS):
+        return ""
+    hh = re.search(r"/vacancy/(\d+)", parts.path)
+    if host == "hh.ru" or host.endswith(".hh.ru"):
+        return f"https://hh.ru/vacancy/{hh.group(1)}" if hh else ""
+    query = urlencode([(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not _TRACKING.match(k)])
+    path = parts.path.rstrip("/") or "/"
+    return urlunsplit(("https", host, path, query, ""))
 
 
 def _parse_time(value: str | None) -> datetime | None:

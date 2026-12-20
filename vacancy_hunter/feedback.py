@@ -15,17 +15,24 @@ from datetime import datetime, timedelta, timezone
 from config import MIN_SALARY_RUB, PENALTY_SENIOR
 from vacancy_hunter.core import GateSettings, default_gates, evaluate
 from vacancy_hunter.database import SeenStore, content_hash
-from vacancy_hunter.filter_and_score import excluded_grade, senior_penalty
+from vacancy_hunter.filter_and_score import excluded_grade, position_grade, senior_penalty
 from vacancy_hunter.salary import parse_salary
+from vacancy_hunter.telegram_heading import telegram_heading
 
 logger = logging.getLogger(__name__)
 
 WINDOW_DAYS = 30
 COMPANY_VOTES = 2
-CHANNEL_VOTES = 3
 SALARY_VOTES = 3
-SENIOR_VOTES = 3
 GRADE_VOTES = 2
+GRADE_HINT = re.compile(
+    r"(?<!\w)(?:senior|сеньор|синьор|сениор|lead|лид|head|middle\s*\+|мидл\s*\+|ведущ\w*|старш\w*|"
+    r"principal|architect|архитектор\w*|staff|эксперт\w*|junior|intern|стаж[её]р\w*)(?!\w)|"
+    r"от\s+(?:[3-9]|\d\d)\+?\s*(?:лет|года)|"
+    r"(?:[3-9]|\d\d)\+\s*(?:лет|года|years)",
+    re.I,
+)
+GRADE_MISSES_DAYS = 180
 PATTERN_MIN_CHARS = 4
 SALARY_FLOOR = 50_000
 SALARY_CEILING = 400_000
@@ -163,15 +170,16 @@ def refresh_suggestions(store: SeenStore, *, now: datetime | None = None) -> lis
     votes = _votes(store, moment)
     gates = effective_gates(store)
     proposals = _blacklist_proposals(votes)
-    for proposal in (_salary_proposal(votes, gates), _senior_proposal(votes, gates)):
-        if proposal is not None:
-            proposals.append(proposal)
+    # Senior is rejected strictly by position_grade; the penalty is no longer tuned from votes.
+    salary = _salary_proposal(votes, gates)
+    if salary is not None:
+        proposals.append(salary)
     proposals.extend(_grade_proposals(votes, gates))
-    listed = {item.casefold() for item in store.blacklist_patterns()}
+    listed = store.blacklist_patterns()
     proposals = [
         proposal
         for proposal in proposals
-        if proposal.kind != "blacklist" or str(proposal.payload["pattern"]).casefold() not in listed
+        if proposal.kind != "blacklist" or not _already_blocked(str(proposal.payload["pattern"]), listed)
     ]
     active = {(proposal.kind, _payload(proposal.payload)) for proposal in proposals}
     for row in store.pending_suggestions():
@@ -255,6 +263,11 @@ def feedback_report(store: SeenStore, *, now: datetime | None = None) -> str:
         lines.append("Компании и каналы по мусору:")
         for name, count in sorted(sources.items(), key=lambda item: (-item[1], item[0].casefold()))[:5]:
             lines.append(f"• {name} — {count}")
+    channel_spam = channel_only_spam(votes)
+    if channel_spam:
+        lines.append("«Спам» без известной компании (только отчёт, канал сам не предлагается):")
+        for name, count in sorted(channel_spam.items(), key=lambda item: (-item[1], item[0].casefold()))[:5]:
+            lines.append(f"• канал {name} — {count}. Исключить вручную: /exclude_channel {name}")
     return "\n".join(lines)
 
 
@@ -392,12 +405,133 @@ def archive_delta(store: SeenStore, proposal: Proposal) -> int:
     changed_gates, changed_patterns = _with_proposal(gates, patterns, proposal)
     extra = 0
     for card in store.all_cards():
-        item = card_to_item(card)
+        item = archive_item(card)
         before, _ = evaluate(item, patterns, gates)
         after, _ = evaluate(item, changed_patterns, changed_gates)
         if before != "reject" and after == "reject":
             extra += 1
     return extra
+
+
+def archive_item(card: dict) -> dict:
+    """Card as a filter input; old Telegram cards get the employer from today's heading parser."""
+    item = card_to_item(card)
+    if item["source"] == "telegram" and item["description"]:
+        title, company = telegram_heading(item["description"])
+        item["company"] = company or item["company"]
+        item["title"] = item["title"] or title
+    elif item["source"] == "habr" and not item["company"]:
+        found = _HABR_COMPANY.match(item["description"])
+        item["company"] = found.group(1).strip() if found else ""
+    return item
+
+
+_HABR_COMPANY = re.compile(r"^Компания\s+«(.{1,80}?)»\s+ищет")
+
+
+EXCLUDE_SCOPES = {"company": "компанию", "channel": "канал"}
+
+
+def exclusion_preview(store: SeenStore, scope: str, raw_name: str) -> dict:
+    """What a typed blacklist entry would hide, before it is saved."""
+    from vacancy_hunter.core import blacklist_match
+
+    name = " ".join(raw_name.split()).lstrip("@") if scope == "channel" else " ".join(raw_name.split())
+    if scope not in EXCLUDE_SCOPES or len(name) < 2:
+        return {"ok": False, "text": f"Формат: /exclude_{scope} имя (не короче двух символов)."}
+    if scope == "company" and not pattern_allowed(name):
+        return {"ok": False, "text": f"«{name}» слишком общее имя для компании, не применяю."}
+    pattern = f"{scope}:{name}"
+    listed = store.blacklist_patterns()
+    if _already_blocked(pattern, listed):
+        return {"ok": False, "text": f"Уже исключено существующей записью блэклиста: {name}."}
+    field = "company" if scope == "company" else "channel_name"
+    hit: list[dict] = []
+    values: dict[str, int] = {}
+    for card in store.all_cards():
+        item = archive_item(card)
+        if blacklist_match(item, [pattern]) is None:
+            continue
+        if blacklist_match(item, listed) is not None:
+            continue
+        hit.append(item)
+        value = " ".join(str(item.get(field) or "").split())
+        values[value] = values.get(value, 0) + 1
+    label = "Компания" if scope == "company" else "Канал"
+    lines = [
+        f"Исключить {EXCLUDE_SCOPES[scope]}: {name}",
+        f"Запись блэклиста: {pattern}",
+        f"{label} сравнивается по вхождению, без учёта регистра. "
+        + ("Канал не учитывается." if scope == "company" else "Компания не учитывается."),
+        f"В архиве затронет карточек: {len(hit)}.",
+    ]
+    if values:
+        lines.append("Совпавшие значения поля:")
+        for value, count in sorted(values.items(), key=lambda pair: (-pair[1], pair[0].casefold()))[:8]:
+            lines.append(f"• {value} — {count}")
+    if hit:
+        lines.append("Примеры:")
+        for item in hit[-5:]:
+            lines.append(f"• {' '.join(str(item['title']).split())[:90]}")
+    return {"ok": True, "pattern": pattern, "count": len(hit), "text": "\n".join(lines)}
+
+
+def apply_exclusion(store: SeenStore, pattern: str) -> str:
+    from vacancy_hunter.core import split_blacklist_pattern
+
+    scope, name = split_blacklist_pattern(pattern)
+    if scope not in EXCLUDE_SCOPES or not name:
+        return "Исключение не распознано."
+    status = store.blacklist_add(pattern)
+    if status == "exists":
+        return f"Уже в блэклисте: {pattern}"
+    if status != "added":
+        return "Имя слишком короткое, не применено."
+    return f"Применено: {pattern}. Отмена: /blacklist remove {pattern}"
+
+
+def grade_misses(store: SeenStore, *, now: datetime | None = None) -> str:
+    """Cards marked «не тот грейд» that the strict grade check still lets through."""
+    moment = now or datetime.now(timezone.utc)
+    since = (moment - timedelta(days=GRADE_MISSES_DAYS)).isoformat()
+    gates = effective_gates(store)
+    latest: dict[str, dict] = {}
+    for event in store.feedback_since(since):
+        if not event["undone_at"]:
+            latest[str(event["content_hash"])] = event
+    marked = [event for event in latest.values() if event["verdict"] == "junk" and event["reason"] == "g"]
+    if not marked:
+        return f"За {GRADE_MISSES_DAYS} дней отметок «🎓 Не тот грейд» нет."
+    misses = []
+    for event in marked:
+        card = store.card_snapshot(str(event["content_hash"]))
+        item = archive_item(card) if card else {"title": str(event["title"] or ""), "description": "", "company": ""}
+        if position_grade(item["title"], item["description"], gates.excluded_grades, company=item["company"]):
+            continue
+        misses.append((event, item))
+    lines = [
+        f"Отметок «🎓 Не тот грейд» за {GRADE_MISSES_DAYS} дней: {len(marked)}. "
+        f"Сейчас ловятся фильтром: {len(marked) - len(misses)}, пропускаются: {len(misses)}.",
+    ]
+    if misses:
+        lines.append("Пропущенные (строка должности и строки с признаками уровня):")
+    for event, item in misses[:15]:
+        title = " ".join(str(item["title"]).split())[:100] or "без названия"
+        lines.append(f"• #{event['id']} {title}")
+        text = f"{item['title']}\n{item['description']}"
+        hints = []
+        for line in text.splitlines():
+            line = " ".join(line.split())
+            if line and GRADE_HINT.search(line) and line[:100] not in hints:
+                hints.append(line[:100])
+        for hint in hints[:3]:
+            lines.append(f"   ↳ {hint}")
+        if not hints:
+            lines.append("   ↳ признаков уровня в тексте не нашёл")
+    if len(misses) > 15:
+        lines.append(f"…и ещё {len(misses) - 15}.")
+    lines.append("Это только отчёт: фильтр не меняется.")
+    return "\n".join(lines)
 
 
 def card_to_item(card: dict) -> dict:
@@ -424,23 +558,46 @@ def _votes(store: SeenStore, now: datetime) -> list[dict]:
 
 
 def _blacklist_proposals(votes: list[dict]) -> list[Proposal]:
-    grouped: dict[tuple[str, str], list[dict]] = {}
+    """Only a known employer becomes a proposal; channel-only spam votes stay in the report."""
+    grouped: dict[str, list[dict]] = {}
     for event in votes:
         target = _target(event)
         if target is None:
             continue
-        grouped.setdefault(target, []).append(event)
+        grouped.setdefault(target[1], []).append(event)
     proposals = []
-    for (kind, key), events in grouped.items():
-        threshold = COMPANY_VOTES if kind == "company" else CHANNEL_VOTES
+    for events in grouped.values():
         spam = [event for event in events if event["verdict"] == "junk" and event["reason"] == "c"]
-        if len(spam) < threshold or _has_positive(events) or not _ratio_ok(events):
+        if len(spam) < COMPANY_VOTES or _has_positive(events) or not _ratio_ok(events):
             continue
-        pattern = _spelling(spam)
-        if not pattern_allowed(pattern):
+        name = _spelling(spam)
+        if not pattern_allowed(name):
             continue
-        proposals.append(Proposal("blacklist", {"pattern": pattern}, [int(event["id"]) for event in spam]))
+        proposals.append(
+            Proposal("blacklist", {"pattern": f"company:{name}"}, [int(event["id"]) for event in spam])
+        )
     return proposals
+
+
+def _already_blocked(pattern: str, listed: list[str]) -> bool:
+    from vacancy_hunter.core import blacklist_match, split_blacklist_pattern
+
+    if pattern.casefold() in {item.casefold() for item in listed}:
+        return True
+    scope, name = split_blacklist_pattern(pattern)
+    field = "channel_name" if scope == "channel" else "company"
+    return blacklist_match({field: name}, listed) is not None
+
+
+def channel_only_spam(votes: list[dict]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for event in votes:
+        if event["verdict"] != "junk" or event["reason"] != "c" or _fold(str(event.get("company") or "")):
+            continue
+        channel = " ".join(str(event.get("channel_name") or "").split())
+        if channel:
+            counts[channel] = counts.get(channel, 0) + 1
+    return counts
 
 
 def _salary_proposal(votes: list[dict], gates: GateSettings) -> Proposal | None:
@@ -461,17 +618,6 @@ def _salary_proposal(votes: list[dict], gates: GateSettings) -> Proposal | None:
     if liked and proposed > min(liked):
         return None
     return Proposal("min_salary", {"value": proposed}, [int(event["id"]) for event in lows])
-
-
-def _senior_proposal(votes: list[dict], gates: GateSettings) -> Proposal | None:
-    junk = [event for event in votes if event["verdict"] == "junk" and event["reason"] == "g" and _senior(event)]
-    if len(junk) < SENIOR_VOTES or gates.penalty_senior >= PENALTY_CEILING:
-        return None
-    liked = [event for event in votes if event["verdict"] in POSITIVE and _senior(event)]
-    if len(liked) >= len(junk):
-        return None
-    proposed = min(PENALTY_CEILING, gates.penalty_senior + PENALTY_STEP)
-    return Proposal("penalty_senior", {"value": proposed}, [int(event["id"]) for event in junk])
 
 
 def _grade_proposals(votes: list[dict], gates: GateSettings) -> list[Proposal]:
@@ -579,18 +725,13 @@ def _safe_extra(words: tuple[str, ...]) -> tuple[str, ...]:
 
 def _target(event: dict) -> tuple[str, str] | None:
     company = _fold(str(event.get("company") or ""))
-    channel = _fold(str(event.get("channel_name") or ""))
-    if company:
-        return "company", company
-    if channel:
-        return "channel", channel
-    return None
+    return ("company", company) if company else None
 
 
 def _spelling(events: list[dict]) -> str:
     counts: dict[str, int] = {}
     for event in events:
-        raw = " ".join(str(event.get("company") or event.get("channel_name") or "").split())
+        raw = " ".join(str(event.get("company") or "").split())
         if raw:
             counts[raw] = counts.get(raw, 0) + 1
     return sorted(counts, key=lambda item: (-counts[item], -len(item), item.casefold()))[0]

@@ -7,6 +7,8 @@ import io
 import json
 import logging
 import re
+import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -25,15 +27,21 @@ from config import (
     PENALTY_SENIOR,
     get_settings,
 )
-from vacancy_hunter.database import SeenStore, default_db_path, title_key
-from vacancy_hunter.filter_and_score import excluded_grade, score_text, senior_penalty
+from vacancy_hunter.database import OUTBOX_GIVE_UP_ATTEMPTS, SeenStore, default_db_path, title_key
+from vacancy_hunter.filter_and_score import position_grade, score_text
+from vacancy_hunter.heartbeat import utc_now, write_json_atomic
+from vacancy_hunter.rejection_history import record_rejections
 from vacancy_hunter.salary import parse_salary, salary_below_minimum
 from vacancy_hunter.habr_parser import fetch_habr
 from vacancy_hunter.hh_parser import fetch_hh
 from vacancy_hunter.report import (
     EMPTY_DIGEST_MARKER,
+    DOWNLOAD_PREFIX,
     build_stats,
     render_markdown,
+    render_rest_markdown,
+    sources_down_message,
+    telegram_card_entries,
     telegram_card_messages,
     telegram_tail_blocks,
 )
@@ -48,6 +56,10 @@ SEND_PAUSE_SECONDS = 1.0
 EXPORT_FIELDS = ("title", "url", "score", "saved", "label", "seen_at", "source")
 DIGEST_NAME = re.compile(r"^digest_[0-9_-]+\.md$")
 SUMMARY_SOURCES = (("HH.ru", "hh"), ("Habr", "habr"), ("Telegram", "telegram"), ("RVC", "rvc"))
+MAX_RETRY_WAIT_SECONDS = 60
+SEND_ATTEMPTS = 3
+SOURCE_ERROR_CHARS = 160
+SEARCH_LAST_FILE = "search_last.json"
 
 
 class SearchResult(NamedTuple):
@@ -55,6 +67,24 @@ class SearchResult(NamedTuple):
     messages: list[tuple[str, dict | None]]
     selected: list[dict]
     suggestion_text: str = ""
+    rest: list[dict] = []
+    delivery: dict | None = None
+
+
+class SourceResult(NamedTuple):
+    items: list[dict]
+    status: str
+    error: str = ""
+
+
+class SendOutcome(NamedTuple):
+    ok: bool
+    retry_after: int | None = None
+    error: str = ""
+    permanent: bool = False
+
+
+_last_source_status: dict[str, dict] = {}
 
 
 class GateSettings(NamedTuple):
@@ -155,34 +185,71 @@ def backfill_runs_from_digests(store: SeenStore) -> int:
     return store.backfill_runs([parse_digest_summary(path) for path in files])
 
 
-def run_search(notify: bool, *, show_all: bool = False) -> SearchResult:
+def run_search(
+    notify: bool,
+    *,
+    show_all: bool = False,
+    chat_id: str | None = None,
+    download_button: bool = False,
+    sender=None,
+) -> SearchResult:
+    """notify=False — старый режим без Telegram: новые вакансии сразу становятся виденными.
+
+    notify=True — вакансии сначала ложатся в очередь vacancy_outbox и становятся виденными
+    только после успешной отправки: топ карточками, остальные одним файлом.
+    """
     settings = get_settings()
     store = SeenStore()
+    started_at = utc_now()
     backfill_runs_from_digests(store)
     run_id = store.start_run()
     store.purge_expired_parked()
+    _last_source_status.clear()
     collected, passed, rejected, parked = gather()
+    source_status = last_source_status()
+    if rejected:
+        try:
+            record_rejections(store, run_id, collected)
+        except sqlite3.Error:
+            logger.exception("Не удалось записать журнал отказов для прогона %s", run_id)
     store.park(parked, PARK_DAYS)
     for item in passed:
         store.remember_card(item, run_id)
     new_items = unseen(passed, store)
     uniques, duplicates = split_duplicates(new_items, store)
+    if notify and sender is None:
+        sender = default_sender(settings, chat_id)
+    queue_mode = notify and sender is not None
     selected = uniques if show_all else uniques[:TOP_N]
-    selected_keys = {item["title_key"] for item in selected}
+    rest = [] if show_all or not queue_mode else uniques[TOP_N:]
+    delivered_keys = {item["title_key"] for item in (*selected, *rest)}
+    delivered_urls = {str(item.get("vacancy_url") or "").strip() for item in (*selected, *rest)} - {""}
     duplicates = [
-        item for item in duplicates if item["duplicate_of"][1] is not None or item["title_key"] in selected_keys
+        item
+        for item in duplicates
+        if item["duplicate_of"][1] is not None
+        or item["title_key"] in delivered_keys
+        or str(item.get("vacancy_url") or "").strip() in delivered_urls
     ]
-    stats = build_stats(collected, rejected, passed, uniques, duplicates, parked=len(parked))
-    for item in selected:
-        store.remember(
-            item["source"],
-            item["url"],
-            item["title"],
-            item["score"],
-            title_key=item["title_key"],
-            original_source=source_label(item),
-            run_id=run_id,
-        )
+    stats = build_stats(
+        collected, rejected, passed, uniques, duplicates, parked=len(parked), source_status=source_status
+    )
+    for item in (*selected, *rest):
+        item["original_source"] = source_label(item)
+    if queue_mode:
+        store.enqueue_outbox([*selected, *rest], run_id)
+    else:
+        for item in selected:
+            store.remember(
+                item["source"],
+                item["url"],
+                item["title"],
+                item["score"],
+                title_key=item["title_key"],
+                original_source=item["original_source"],
+                run_id=run_id,
+                vacancy_url=item.get("vacancy_url"),
+            )
     for item in duplicates:
         store.remember(
             item["source"],
@@ -193,12 +260,21 @@ def run_search(notify: bool, *, show_all: bool = False) -> SearchResult:
             is_duplicate=True,
             original_source=item["duplicate_of"][0],
             run_id=run_id,
+            vacancy_url=item.get("vacancy_url"),
         )
     shown_duplicates = [] if HIDE_DUPLICATES else duplicates
-    digest_path = write_digest(selected, stats, duplicates=shown_duplicates)
+    digest_path = write_digest([*selected, *rest], stats, duplicates=shown_duplicates)
     messages = telegram_messages(selected, stats, shown_duplicates)
-    if notify:
-        send_telegram(settings.telegram_bot_token, settings.chat_id, selected, messages)
+    delivery = None
+    if queue_mode:
+        tail = [(chunk, None) for chunk in chunk_messages(telegram_tail_blocks(stats, shown_duplicates))]
+        if download_button and tail:
+            tail[-1] = (tail[-1][0], _download_markup(digest_path.name))
+        delivery = deliver_outbox(store, sender, show_all=show_all, tail=tail)
+        if stats.sources_down and not delivery["sent_cards"] and not delivery["sent_in_file"]:
+            delivery["alert_sent"] = sender.send_message(sources_down_message(stats)).ok
+    elif notify:
+        logger.warning("TELEGRAM_BOT_TOKEN или CHAT_ID пуст, отправка пропущена")
     store.finish_run(
         run_id,
         collected_by_source={source: len(items) for source, items in collected.items()},
@@ -207,13 +283,211 @@ def run_search(notify: bool, *, show_all: bool = False) -> SearchResult:
         new_count=len(uniques),
         duplicates_count=len(duplicates),
         digest_file=digest_path.name,
+        source_status=source_status,
+    )
+    write_search_last(
+        store.path.parent,
+        started_at=started_at,
+        status="sources_down" if stats.sources_down else "ok",
+        source_status=source_status,
+        collected={source: len(items) for source, items in collected.items()},
+        delivery=delivery,
+        run_id=run_id,
     )
     suggestion_text = _suggestion_text(store)
-    if notify and suggestion_text:
-        if selected:
+    if queue_mode and suggestion_text:
+        time.sleep(SEND_PAUSE_SECONDS)
+        sender.send_message(suggestion_text, parse_mode=None)
+    return SearchResult(digest_path, messages, selected, suggestion_text, rest, delivery)
+
+
+def last_source_status() -> dict[str, dict]:
+    return {label: dict(info) for label, info in _last_source_status.items()}
+
+
+def write_search_last(
+    directory: Path,
+    *,
+    started_at: str,
+    status: str,
+    source_status: dict | None = None,
+    collected: dict | None = None,
+    delivery: dict | None = None,
+    run_id: int | None = None,
+    error: str = "",
+) -> None:
+    """Итог последнего поиска для сторожа и сводки."""
+    sources = {}
+    for label, count in (collected or {}).items():
+        info = (source_status or {}).get(label) or {}
+        sources[label] = {"count": count, "status": info.get("status") or "unknown", "error": info.get("error") or ""}
+    payload = {
+        "started_at": started_at,
+        "finished_at": utc_now(),
+        "status": status,
+        "run_id": run_id,
+        "collected": sources,
+        "delivery": delivery or {},
+        "error": error,
+    }
+    try:
+        write_json_atomic(directory / SEARCH_LAST_FILE, payload)
+    except OSError:
+        logger.exception("Не удалось записать %s", SEARCH_LAST_FILE)
+
+
+def default_sender(settings, chat_id: str | None = None):
+    target = (chat_id or getattr(settings, "chat_id", "") or "").strip()
+    token = (getattr(settings, "telegram_bot_token", "") or "").strip()
+    if not token or not target:
+        return None
+    return TelegramSender(token, target)
+
+
+def _download_markup(digest_file: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "📥 Скачать этот дайджест", "callback_data": f"{DOWNLOAD_PREFIX}{digest_file}"}]
+        ]
+    }
+
+
+class TelegramSender:
+    """Отправка через Bot API: 429 с retry_after до минуты ждём, дольше — откладываем."""
+
+    def __init__(self, token: str, chat_id: str, *, sleep=None, max_wait: int = MAX_RETRY_WAIT_SECONDS) -> None:
+        self.token = token
+        self.chat_id = chat_id
+        self.max_wait = max_wait
+        self._sleep = sleep or time.sleep
+
+    def send_message(self, text: str, markup: dict | None = None, *, parse_mode: str | None = "HTML") -> SendOutcome:
+        data = {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": "true"}
+        if parse_mode:
+            data["parse_mode"] = parse_mode
+        if markup is not None:
+            data["reply_markup"] = json.dumps(markup, ensure_ascii=False)
+        return self._call("sendMessage", data)
+
+    def send_document(self, filename: str, content: bytes, caption: str = "") -> SendOutcome:
+        data = {"chat_id": self.chat_id, "caption": caption}
+        return self._call("sendDocument", data, files={"document": (filename, content)})
+
+    def _call(self, method: str, data: dict, files: dict | None = None) -> SendOutcome:
+        url = f"https://api.telegram.org/bot{self.token}/{method}"
+        for attempt in range(SEND_ATTEMPTS):
+            try:
+                response = requests.post(url, data=data, files=files, timeout=(10, 60))
+            except requests.RequestException as exc:
+                # Текст исключения содержит адрес с токеном, поэтому в журнал идёт только тип.
+                logger.warning("Telegram %s не выполнен: %s", method, type(exc).__name__)
+                return SendOutcome(False, error=type(exc).__name__)
+            if response.ok:
+                return SendOutcome(True)
+            if response.status_code == 429:
+                delay = _retry_after(response)
+                if delay > self.max_wait or attempt == SEND_ATTEMPTS - 1:
+                    logger.warning("Telegram ответил 429, retry_after=%s с, вакансии остаются в очереди", delay)
+                    return SendOutcome(False, retry_after=delay, error="HTTP 429")
+                logger.warning("Telegram ответил 429, повтор через %s с", delay)
+                self._sleep(delay)
+                continue
+            logger.warning("Telegram %s ответил статусом %s", method, response.status_code)
+            return SendOutcome(False, error=f"HTTP {response.status_code}", permanent=response.status_code == 400)
+        return SendOutcome(False, error="нет ответа")
+
+
+def deliver_outbox(
+    store: SeenStore,
+    sender,
+    *,
+    show_all: bool = False,
+    tail: list[tuple[str, dict | None]] | tuple = (),
+    now: datetime | None = None,
+) -> dict:
+    """Досылает очередь: топ карточками, остальное файлом; виденными становятся только доставленные."""
+    report = {"sent_cards": 0, "sent_in_file": 0, "queued": 0, "error": "", "tail_sent": False}
+    items = store.outbox_items(now=now)
+    stopped = False
+    if items:
+        _annotate_warnings(items, store)
+        cards = items if show_all else items[:TOP_N]
+        rest = [] if show_all else items[TOP_N:]
+        entries = telegram_card_entries(cards)
+        for index, (text, markup, item) in enumerate(entries):
+            if index:
+                time.sleep(SEND_PAUSE_SECONDS)
+            outcome = sender.send_message(text, markup)
+            if outcome.ok:
+                store.mark_delivered([item])
+                report["sent_cards"] += 1
+                continue
+            if outcome.permanent:
+                _handle_rejected_card(store, item, outcome)
+                continue
+            remaining = [entry[2] for entry in entries[index:]] + rest
+            store.defer_outbox(remaining, error=outcome.error, next_attempt_at=_next_attempt(outcome, now))
+            report["error"] = outcome.error
+            stopped = True
+            break
+        if rest and not stopped:
             time.sleep(SEND_PAUSE_SECONDS)
-        notify_owner(suggestion_text)
-    return SearchResult(digest_path, messages, selected, suggestion_text)
+            moment = datetime.now()
+            content = render_rest_markdown(rest, day=moment.date().isoformat()).encode("utf-8")
+            outcome = sender.send_document(
+                f"vacancies_rest_{moment:%Y-%m-%d_%H%M}.md",
+                content,
+                caption=f"Остальные подходящие вакансии: {len(rest)}",
+            )
+            if outcome.ok:
+                store.mark_delivered(rest)
+                report["sent_in_file"] = len(rest)
+            else:
+                store.defer_outbox(rest, error=outcome.error, next_attempt_at=_next_attempt(outcome, now))
+                report["error"] = outcome.error
+                stopped = True
+    report["queued"] = store.outbox_count()
+    if not stopped and (report["sent_cards"] or report["sent_in_file"]):
+        for text, markup in tail:
+            time.sleep(SEND_PAUSE_SECONDS)
+            if not sender.send_message(text, markup).ok:
+                break
+        else:
+            report["tail_sent"] = bool(tail)
+    if report["queued"]:
+        logger.warning("В очереди на отправку осталось вакансий: %s", report["queued"])
+    return report
+
+
+def _next_attempt(outcome: SendOutcome, now: datetime | None) -> datetime | None:
+    if not outcome.retry_after:
+        return None
+    return (now or datetime.now(timezone.utc)) + timedelta(seconds=outcome.retry_after)
+
+
+def _handle_rejected_card(store: SeenStore, item: dict, outcome: SendOutcome) -> None:
+    attempts = int((item.get("_outbox") or {}).get("attempts") or 0) + 1
+    if attempts >= OUTBOX_GIVE_UP_ATTEMPTS:
+        logger.error(
+            "Telegram %s раз отклонил карточку (%s), она отмечена виденной и есть в дайджесте: %s",
+            attempts,
+            outcome.error,
+            item.get("url"),
+        )
+        store.mark_delivered([item])
+        return
+    store.defer_outbox([item], error=outcome.error)
+
+
+def _annotate_warnings(items: list[dict], store: SeenStore) -> None:
+    try:
+        from vacancy_hunter.warnings import annotate_warnings
+    except ImportError:
+        return
+    try:
+        annotate_warnings(items, store)
+    except Exception:
+        logger.exception("Предупреждения к вакансиям не посчитаны, отправляю без них")
 
 
 def telegram_messages(items: list[dict], stats, duplicates: list[dict]) -> list[tuple[str, dict | None]]:
@@ -229,7 +503,7 @@ def gather() -> tuple[dict[str, list[dict]], list[dict], int, list[dict]]:
     patterns = store.blacklist_patterns() if store is not None else []
     from vacancy_hunter.feedback import effective_gates
 
-    passed, rejected, parked = apply_filter(collected, patterns, effective_gates(store))
+    passed, rejected, parked = apply_filter(collected, patterns, effective_gates(store), annotate=True)
     passed.sort(key=lambda item: (-item["score"], item["title"]))
     return collected, passed, rejected, parked
 
@@ -243,15 +517,46 @@ def collect(settings) -> dict[str, list[dict]]:
     }
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = {label: pool.submit(safe, label, func) for label, func in sources.items()}
-        return {label: future.result() for label, future in futures.items()}
+        results = {label: future.result() for label, future in futures.items()}
+    _last_source_status.clear()
+    for label, result in results.items():
+        _last_source_status[label] = {"status": result.status, "count": len(result.items), "error": result.error}
+        logger.info("Источник %s: %s, вакансий %s", label, result.status, len(result.items))
+    return {label: result.items for label, result in results.items()}
 
 
-def safe(label: str, func):
+class _ThreadWarnings(logging.Handler):
+    """Парсеры глотают сетевые ошибки и пишут WARNING: ловим их в потоке своего источника."""
+
+    def __init__(self, thread_id: int) -> None:
+        super().__init__(logging.WARNING)
+        self.thread_id = thread_id
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.thread != self.thread_id:
+            return
+        try:
+            self.messages.append(record.getMessage())
+        except Exception:
+            self.messages.append(str(record.msg))
+
+
+def safe(label: str, func) -> SourceResult:
+    """Статусы: ok — есть вакансии; partial — есть, но были ошибки; empty — пусто без ошибок; error — сбой."""
+    watcher = _ThreadWarnings(threading.get_ident())
+    root = logging.getLogger()
+    root.addHandler(watcher)
     try:
-        return func()
-    except Exception:
+        items = list(func() or [])
+    except Exception as exc:
         logger.exception("%s: сбор прерван, источник пропущен", label)
-        return []
+        return SourceResult([], "error", f"{type(exc).__name__}: {exc}"[:SOURCE_ERROR_CHARS])
+    finally:
+        root.removeHandler(watcher)
+    if watcher.messages:
+        return SourceResult(items, "partial" if items else "error", watcher.messages[-1][:SOURCE_ERROR_CHARS])
+    return SourceResult(items, "ok" if items else "empty")
 
 
 def open_store_if_exists() -> SeenStore | None:
@@ -263,7 +568,11 @@ def open_store_if_exists() -> SeenStore | None:
 def unseen(items: list[dict], store: SeenStore | None) -> list[dict]:
     if store is None:
         return list(items)
-    return [item for item in items if not store.has(item["source"], item["url"])]
+    return [
+        item
+        for item in items
+        if not store.has(item["source"], item["url"]) and not store.queued(item["source"], item["url"])
+    ]
 
 
 def source_label(item: dict) -> str:
@@ -274,19 +583,34 @@ def split_duplicates(items: list[dict], store: SeenStore | None) -> tuple[list[d
     uniques: list[dict] = []
     duplicates: list[dict] = []
     first_in_run: dict[str, str] = {}
+    first_url_in_run: dict[str, str] = {}
+    same_link: set[tuple[str, str]] = set()
     for item in items:
+        # Один источник может вернуть ту же ссылку на два запроса (HH): это не повтор, а та же запись.
+        link = (str(item.get("source") or ""), str(item.get("url") or ""))
+        if link in same_link:
+            continue
+        same_link.add(link)
         enriched = dict(item)
         key = title_key(enriched.get("title") or "", enriched.get("description") or "")
         enriched["title_key"] = key
+        vacancy_url = str(enriched.get("vacancy_url") or "").strip()
         original = store.find_original(key) if store is not None else None
+        if original is None and vacancy_url and store is not None:
+            original = store.find_by_vacancy_url(vacancy_url)
         if original is not None:
             enriched["duplicate_of"] = original
             duplicates.append(enriched)
         elif key in first_in_run:
             enriched["duplicate_of"] = (first_in_run[key], None)
             duplicates.append(enriched)
+        elif vacancy_url and vacancy_url in first_url_in_run:
+            enriched["duplicate_of"] = (first_url_in_run[vacancy_url], None)
+            duplicates.append(enriched)
         else:
             first_in_run[key] = source_label(enriched)
+            if vacancy_url:
+                first_url_in_run[vacancy_url] = source_label(enriched)
             uniques.append(enriched)
     return uniques, duplicates
 
@@ -295,19 +619,24 @@ def apply_filter(
     collected: dict[str, list[dict]],
     blacklist: list[str] | tuple[str, ...] = (),
     gates: GateSettings | None = None,
+    *,
+    annotate: bool = False,
 ) -> tuple[list[dict], int, list[dict]]:
     passed: list[dict] = []
     parked: list[dict] = []
     rejected = 0
     for items in collected.values():
-        for item in items:
-            verdict, enriched = evaluate(item, blacklist, gates)
+        for index, item in enumerate(items):
+            reasons: list[str] = []
+            verdict, enriched = evaluate(item, blacklist, gates, rejection_reasons=reasons)
             if verdict == "pass":
                 passed.append(enriched)
             elif verdict == "park":
                 parked.append(enriched)
             else:
                 rejected += 1
+                if annotate:
+                    items[index] = dict(item, rejection_reason=reasons[0])
     return passed, rejected, parked
 
 
@@ -315,28 +644,40 @@ def evaluate(
     item: dict,
     blacklist: list[str] | tuple[str, ...] = (),
     gates: GateSettings | None = None,
+    *,
+    rejection_reasons: list[str] | None = None,
 ) -> tuple[str, dict | None]:
-    """Гейты по порядку: ссылка, блэклист, грейд, зарплата, скоринг, штраф senior, порог."""
+    """Гейты по порядку: ссылка, блэклист, грейд, зарплата, скоринг, порог."""
+    def reject(reason: str) -> tuple[str, None]:
+        if rejection_reasons is not None:
+            rejection_reasons.append(reason)
+        return "reject", None
+
     gates = gates or default_gates()
     if not item.get("url"):
-        return "reject", None
+        return reject("missing_url")
     if blacklist_match(item, blacklist) is not None:
-        return "reject", None
+        return reject("blacklist")
     title = item.get("title") or ""
-    if excluded_grade(title, gates.excluded_grades) is not None:
-        return "reject", None
+    level = str(item.get("seniority_level") or "").casefold()
+    if level == "senior" or (level in ("lead", "head") and level in gates.excluded_grades):
+        return reject(f"grade:{level}")
+    grade = position_grade(title, item.get("description") or "", gates.excluded_grades,
+                           company=item.get("company") or "")
+    if grade:
+        return reject(f"grade:{grade}")
     salary = parse_salary(item)
     if salary_below_minimum(salary, gates.min_salary_rub):
-        return "reject", None
+        return reject("salary")
     text = "\n".join(
         part for part in (title, item.get("description") or "", item.get("salary") or "") if part
     )
-    scored = score_text(text, item.get("published_at"))
+    scored = score_text(text, item.get("published_at"), rejection_reasons=rejection_reasons)
     if scored is None:
         return "reject", None
-    score = scored.score - senior_penalty(title, gates.penalty_senior)
+    score = scored.score
     if score < PARK_FLOOR:
-        return "reject", None
+        return reject("below_park_floor")
     enriched = dict(item)
     enriched["score"] = score
     enriched["source_type"] = enriched.get("source_type") or enriched.get("source")
@@ -349,13 +690,30 @@ def evaluate(
     return ("pass" if score >= PASS_SCORE else "park"), enriched
 
 
+BLACKLIST_SCOPES = {"company": ("company",), "channel": ("channel_name",)}
+
+
 def blacklist_match(item: dict, patterns: list[str] | tuple[str, ...]) -> str | None:
-    fields = [str(item.get(name) or "").casefold() for name in ("channel_name", "company")]
+    """'company:X' checks only the employer, 'channel:X' only the channel, plain X checks both."""
     for pattern in patterns:
-        needle = pattern.casefold().strip()
-        if needle and any(needle in field for field in fields):
+        scope, needle = split_blacklist_pattern(pattern)
+        if not needle:
+            continue
+        names = BLACKLIST_SCOPES.get(scope, ("channel_name", "company"))
+        fields = [" ".join(str(item.get(name) or "").casefold().replace("ё", "е").split()) for name in names]
+        if any(needle in field for field in fields):
             return pattern
     return None
+
+
+def split_blacklist_pattern(pattern: str) -> tuple[str, str]:
+    scope, sep, rest = pattern.partition(":")
+    key = scope.strip().casefold()
+    if sep and key in BLACKLIST_SCOPES:
+        value = rest
+    else:
+        key, value = "", pattern
+    return key, " ".join(value.casefold().replace("ё", "е").split())
 
 
 def write_digest(

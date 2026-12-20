@@ -18,7 +18,10 @@ _DEDUP_COLUMNS = (
     ("is_duplicate", "INTEGER DEFAULT 0"),
     ("original_source", "TEXT"),
     ("run_id", "INTEGER"),
+    ("vacancy_url", "TEXT"),
 )
+SQLITE_HEADER = b"SQLite format 3\x00"
+OUTBOX_GIVE_UP_ATTEMPTS = 5
 HASH_PREFIX_CHARS = 32
 LABELS = ("relevant", "junk")
 _ARCHIVE_TABLES = (
@@ -114,6 +117,24 @@ _ARCHIVE_TABLES = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS vacancy_outbox (
+        content_hash TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        score INTEGER NOT NULL,
+        title_key TEXT,
+        vacancy_url TEXT,
+        original_source TEXT,
+        run_id INTEGER,
+        payload TEXT NOT NULL,
+        queued_at TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT,
+        last_error TEXT
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS settings_overrides (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
@@ -123,8 +144,47 @@ _ARCHIVE_TABLES = (
     )
     """,
 )
-_CARD_COLUMNS = (("company", "TEXT"),)
+_CARD_COLUMNS = (("company", "TEXT"), ("vacancy_url", "TEXT"))
+_RUN_COLUMNS = (("source_status", "TEXT"),)
 BLACKLIST_MIN_CHARS = 2
+
+
+class DatabaseFileError(RuntimeError):
+    """Файл базы есть, но пустой или не SQLite: пересоздавать молча нельзя."""
+
+
+def check_database_file(path: Path, *, deep: bool = False) -> None:
+    """Новая база создаётся, только если файла нет; пустой или битый файл — ошибка."""
+    if not path.exists():
+        return
+    size = path.stat().st_size
+    if size == 0:
+        raise DatabaseFileError(
+            f"Файл базы {path.name} пустой (0 байт). Восстановите его из резервной копии "
+            "или удалите вручную, если нужна новая пустая база."
+        )
+    with path.open("rb") as handle:
+        header = handle.read(len(SQLITE_HEADER))
+    if header != SQLITE_HEADER:
+        raise DatabaseFileError(f"Файл базы {path.name} не похож на SQLite ({size} байт). Восстановите его из резервной копии.")
+    if not deep:
+        return
+    try:
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=10)
+        try:
+            result = connection.execute("PRAGMA quick_check").fetchone()
+        finally:
+            connection.close()
+    except sqlite3.DatabaseError as exc:
+        raise DatabaseFileError(f"Файл базы {path.name} не открывается: {exc}") from exc
+    if result is None or result[0] != "ok":
+        raise DatabaseFileError(f"Файл базы {path.name} повреждён: {result[0] if result else 'нет ответа'}")
+
+
+def _json_default(value):
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
 
 
 def normalize_title(text: str) -> str:
@@ -163,6 +223,7 @@ class SeenStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or default_db_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        check_database_file(self.path)
         self._ensure_schema()
 
     def has(self, source: str, url: str) -> bool:
@@ -185,20 +246,180 @@ class SeenStore:
         is_duplicate: bool = False,
         original_source: str | None = None,
         run_id: int | None = None,
+        vacancy_url: str | None = None,
     ) -> bool:
-        digest = content_hash(source, url)
-        seen_at = datetime.now(timezone.utc).isoformat()
         with self._connect() as connection:
-            cursor = connection.execute(
-                """
-                INSERT OR IGNORE INTO seen_vacancies
-                    (content_hash, source, url, title, score, seen_at,
-                     title_key, is_duplicate, original_source, run_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (digest, source, url, title, score, seen_at, title_key, int(is_duplicate), original_source, run_id),
+            return self._insert_seen(
+                connection,
+                source,
+                url,
+                title,
+                score,
+                title_key=title_key,
+                is_duplicate=is_duplicate,
+                original_source=original_source,
+                run_id=run_id,
+                vacancy_url=vacancy_url,
             )
-            return cursor.rowcount == 1
+
+    @staticmethod
+    def _insert_seen(
+        connection,
+        source: str,
+        url: str,
+        title: str,
+        score: int,
+        *,
+        title_key: str | None,
+        is_duplicate: bool,
+        original_source: str | None,
+        run_id: int | None,
+        vacancy_url: str | None,
+    ) -> bool:
+        cursor = connection.execute(
+            """
+            INSERT OR IGNORE INTO seen_vacancies
+                (content_hash, source, url, title, score, seen_at,
+                 title_key, is_duplicate, original_source, run_id, vacancy_url)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                content_hash(source, url),
+                source,
+                url,
+                title,
+                score,
+                datetime.now(timezone.utc).isoformat(),
+                title_key,
+                int(is_duplicate),
+                original_source,
+                run_id,
+                vacancy_url or None,
+            ),
+        )
+        return cursor.rowcount == 1
+
+    def queued(self, source: str, url: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM vacancy_outbox WHERE content_hash = ?",
+                (content_hash(source, url),),
+            ).fetchone()
+        return row is not None
+
+    def enqueue_outbox(self, items: list[dict], run_id: int | None) -> int:
+        """Новые вакансии ждут отправки здесь; виденными они станут только после успеха."""
+        queued_at = datetime.now(timezone.utc).isoformat()
+        added = 0
+        with self._connect() as connection:
+            for item in items:
+                digest = content_hash(item["source"], item["url"])
+                if connection.execute("SELECT 1 FROM seen_vacancies WHERE content_hash = ?", (digest,)).fetchone():
+                    continue
+                cursor = connection.execute(
+                    """
+                    INSERT OR IGNORE INTO vacancy_outbox
+                        (content_hash, source, url, title, score, title_key, vacancy_url,
+                         original_source, run_id, payload, queued_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        digest,
+                        item["source"],
+                        item["url"],
+                        item.get("title") or "",
+                        int(item.get("score") or 0),
+                        item.get("title_key"),
+                        item.get("vacancy_url") or None,
+                        item.get("original_source"),
+                        run_id,
+                        json.dumps(item, ensure_ascii=False, default=_json_default),
+                        queued_at,
+                    ),
+                )
+                added += cursor.rowcount
+        return added
+
+    def outbox_items(self, *, now: datetime | None = None, due_only: bool = True) -> list[dict]:
+        current = (now or datetime.now(timezone.utc)).isoformat()
+        query = "SELECT * FROM vacancy_outbox"
+        params: tuple = ()
+        if due_only:
+            query += " WHERE next_attempt_at IS NULL OR next_attempt_at <= ?"
+            params = (current,)
+        query += " ORDER BY score DESC, queued_at, title"
+        with self._connect() as connection:
+            rows = connection.execute(query, params).fetchall()
+        items = []
+        for row in rows:
+            item = json.loads(row["payload"])
+            item["_outbox"] = {
+                "content_hash": row["content_hash"],
+                "run_id": row["run_id"],
+                "attempts": int(row["attempts"] or 0),
+                "queued_at": row["queued_at"],
+            }
+            items.append(item)
+        return items
+
+    def outbox_count(self) -> int:
+        with self._connect() as connection:
+            return int(connection.execute("SELECT COUNT(*) FROM vacancy_outbox").fetchone()[0])
+
+    def defer_outbox(self, items: list[dict], *, error: str, next_attempt_at: datetime | None = None) -> None:
+        stamp = next_attempt_at.isoformat() if next_attempt_at is not None else None
+        with self._connect() as connection:
+            connection.executemany(
+                """
+                UPDATE vacancy_outbox
+                SET attempts = attempts + 1, last_error = ?, next_attempt_at = ?
+                WHERE content_hash = ?
+                """,
+                [(error[:300], stamp, content_hash(item["source"], item["url"])) for item in items],
+            )
+
+    def mark_delivered(self, items: list[dict], run_id: int | None = None) -> int:
+        """Одна транзакция: запись в seen_vacancies и удаление из очереди."""
+        added = 0
+        with self._connect() as connection:
+            for item in items:
+                queued = item.get("_outbox") or {}
+                added += self._insert_seen(
+                    connection,
+                    item["source"],
+                    item["url"],
+                    item.get("title") or "",
+                    int(item.get("score") or 0),
+                    title_key=item.get("title_key"),
+                    is_duplicate=False,
+                    original_source=item.get("original_source"),
+                    run_id=queued.get("run_id", run_id),
+                    vacancy_url=item.get("vacancy_url"),
+                )
+                connection.execute(
+                    "DELETE FROM vacancy_outbox WHERE content_hash = ?",
+                    (content_hash(item["source"], item["url"]),),
+                )
+        return added
+
+    def find_by_vacancy_url(self, vacancy_url: str) -> tuple[str, str] | None:
+        wanted = (vacancy_url or "").strip()
+        if not wanted:
+            return None
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT COALESCE(original_source, source), seen_at FROM seen_vacancies WHERE vacancy_url = ?
+                UNION ALL
+                SELECT COALESCE(original_source, source), queued_at FROM vacancy_outbox WHERE vacancy_url = ?
+                ORDER BY 2
+                LIMIT 1
+                """,
+                (wanted, wanted),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row[0]), str(row[1])
 
     def start_run(self) -> int:
         started_at = datetime.now(timezone.utc).isoformat()
@@ -216,6 +437,7 @@ class SeenStore:
         new_count: int,
         duplicates_count: int,
         digest_file: str,
+        source_status: dict[str, dict] | None = None,
     ) -> None:
         finished_at = datetime.now(timezone.utc).isoformat()
         with self._connect() as connection:
@@ -223,7 +445,7 @@ class SeenStore:
                 """
                 UPDATE runs
                 SET finished_at = ?, collected_total = ?, collected_by_source = ?, passed = ?,
-                    filtered = ?, new_count = ?, duplicates_count = ?, digest_file = ?
+                    filtered = ?, new_count = ?, duplicates_count = ?, digest_file = ?, source_status = ?
                 WHERE run_id = ?
                 """,
                 (
@@ -235,6 +457,7 @@ class SeenStore:
                     new_count,
                     duplicates_count,
                     digest_file,
+                    json.dumps(source_status, ensure_ascii=False) if source_status else None,
                     run_id,
                 ),
             )
@@ -286,8 +509,8 @@ class SeenStore:
                 """
                 INSERT OR IGNORE INTO vacancy_cards
                     (content_hash, title, url, description, salary, source, channel_name,
-                     published_at, matched_words, score, seen_at, run_id, company)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     published_at, matched_words, score, seen_at, run_id, company, vacancy_url)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     content_hash(item["source"], item["url"]),
@@ -303,6 +526,7 @@ class SeenStore:
                     datetime.now(timezone.utc).isoformat(),
                     run_id,
                     item.get("company") or "",
+                    item.get("vacancy_url") or None,
                 ),
             )
             return cursor.rowcount == 1
@@ -715,10 +939,14 @@ class SeenStore:
                 SELECT COALESCE(original_source, source), seen_at
                 FROM seen_vacancies
                 WHERE title_key = ?
-                ORDER BY seen_at
+                UNION ALL
+                SELECT COALESCE(original_source, source), queued_at
+                FROM vacancy_outbox
+                WHERE title_key = ?
+                ORDER BY 2
                 LIMIT 1
                 """,
-                (key,),
+                (key, key),
             ).fetchone()
         if row is None:
             return None
@@ -856,6 +1084,13 @@ class SeenStore:
                 if column not in card_columns:
                     connection.execute(f"ALTER TABLE vacancy_cards ADD COLUMN {column} {kind}")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_vacancy_cards_run_id ON vacancy_cards (run_id)")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_seen_vacancies_vacancy_url ON seen_vacancies (vacancy_url)"
+            )
+            run_columns = {row[1] for row in connection.execute("PRAGMA table_info(runs)")}
+            for column, kind in _RUN_COLUMNS:
+                if column not in run_columns:
+                    connection.execute(f"ALTER TABLE runs ADD COLUMN {column} {kind}")
             blacklist_columns = {row[1] for row in connection.execute("PRAGMA table_info(blacklist)")}
             if "suggestion_id" not in blacklist_columns:
                 connection.execute("ALTER TABLE blacklist ADD COLUMN suggestion_id INTEGER")
