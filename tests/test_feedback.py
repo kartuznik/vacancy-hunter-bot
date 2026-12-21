@@ -12,9 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bot import (
     card_actions_keyboard,
-    history_limit,
     label_reply,
-    reason_keyboard,
+    multi_reason_keyboard,
     reason_reply,
 )
 from vacancy_hunter.core import GateSettings, evaluate
@@ -30,7 +29,6 @@ from vacancy_hunter.feedback import (
     pending_views,
     refresh_suggestions,
     overrides_report,
-    reset_journal,
     reset_override,
     undo_event,
 )
@@ -155,7 +153,7 @@ def test_channel_only_spam_is_reported_not_proposed(tmp_path):
         _vote(store, url=f"https://t.me/spam_jobs/{index}", channel="spam_jobs", company="")
     assert refresh_suggestions(store, now=NOW) == []
     report = feedback_report(store, now=NOW)
-    assert "канал spam_jobs — 4" in report and "/exclude_channel spam_jobs" in report
+    assert "канал spam_jobs — 4" in report and "/filters channel spam_jobs" in report
 
 
 def test_legacy_plain_pattern_suppresses_company_proposal(tmp_path):
@@ -316,17 +314,15 @@ def test_undo_removes_the_vote_and_the_label(tmp_path):
 
 def test_reason_buttons_fit_callback_limit():
     prefix = "a" * HASH_PREFIX_CHARS
-    for row in reason_keyboard(prefix).inline_keyboard:
+    for row in multi_reason_keyboard(prefix, 0).inline_keyboard:
         for button in row:
             assert len(button.callback_data.encode("utf-8")) <= 64
-    for button in card_actions_keyboard(prefix).inline_keyboard[0]:
-        assert len(button.callback_data.encode("utf-8")) <= 64
-    assert history_limit("") == 10
-    assert history_limit("30") == 30
-    assert history_limit("31") is None
+    for row in card_actions_keyboard(prefix).inline_keyboard:
+        for button in row:
+            assert len(button.callback_data.encode("utf-8")) <= 64
 
 
-def test_report_history_and_reset_keep_applied_changes(tmp_path):
+def test_report_and_history_keep_applied_changes(tmp_path):
     store = _store(tmp_path)
     for index in range(2):
         _vote(store, url=f"https://t.me/a/{index}", company="Acme Studio")
@@ -339,8 +335,6 @@ def test_report_history_and_reset_keep_applied_changes(tmp_path):
     assert "Acme Studio" not in text
     assert "мусор" in text
     assert active
-    assert reset_journal(store).startswith("Журнал очищен")
-    assert store.feedback_recent(10) == []
     assert store.blacklist_patterns() == ["company:Acme Studio"]
     assert store.suggestion(suggestion_id)["status"] == "accepted"
 

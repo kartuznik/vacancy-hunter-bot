@@ -255,7 +255,7 @@ def refresh_suggestions(store: SeenStore, *, now: datetime | None = None) -> lis
 def format_created(store: SeenStore, created: list[dict]) -> str:
     if not created:
         return ""
-    lines = [f"Новые предложения по фильтрам: {len(created)}. Подтверждение: /suggestions"]
+    lines = [f"Новые предложения по фильтрам: {len(created)}. Подтверждение: /filters, вкладка «Предложения»"]
     for item in created:
         delta = archive_delta(store, Proposal(item["kind"], item["payload"], item["evidence"]))
         lines.append(f"• {describe(item['kind'], item['payload'])}. В архиве отсеет ещё {delta}.")
@@ -353,7 +353,7 @@ def feedback_report(store: SeenStore, *, now: datetime | None = None) -> str:
     if channel_spam:
         lines.append("«Спам» без известной компании (только отчёт, канал сам не предлагается):")
         for name, count in sorted(channel_spam.items(), key=lambda item: (-item[1], item[0].casefold()))[:5]:
-            lines.append(f"• канал {name} — {count}. Исключить вручную: /exclude_channel {name}")
+            lines.append(f"• канал {name} — {count}. Исключить вручную: /filters channel {name}")
     return "\n".join(lines)
 
 
@@ -453,7 +453,6 @@ def overrides_report(store: SeenStore) -> str:
             shown = ", ".join(_extra_grades(row["value"])) or "пусто"
         when = _aware(str(row["applied_at"])).astimezone()
         lines.append(f"• {key} = {shown} (в config.py: {defaults[key]}), с {when:%d.%m %H:%M}")
-    lines.append("Откат: /override_reset КЛЮЧ")
     return "\n".join(lines)
 
 
@@ -470,13 +469,13 @@ def reset_override(store: SeenStore, raw_key: str, *, now: datetime | None = Non
 
 
 SETTINGS_HELP = (
-    "Изменить: /settings senior_years N (от {low} до {high}).\n"
-    "Вернуть значение из config.py: /settings senior_years reset"
+    "Изменить: /filters senior N (от {low} до {high}).\n"
+    "Вернуть значение из config.py: /filters senior reset"
 )
 
 
 def settings_command(store: SeenStore, argument: str, *, now: datetime | None = None) -> str:
-    """/settings: show tunable filter values or change the Senior experience threshold."""
+    """/filters senior: show tunable filter values or change the Senior experience threshold."""
     parts = argument.split()
     help_text = SETTINGS_HELP.format(low=SENIOR_YEARS_FLOOR, high=SENIOR_YEARS_CEILING)
     if not parts:
@@ -505,14 +504,6 @@ def settings_command(store: SeenStore, argument: str, *, now: datetime | None = 
         previous_value=str(previous), applied_at=_stamp(now),
     )
     return f"senior_years: {previous} → {value}. Действует со следующего поиска."
-
-
-def reset_journal(store: SeenStore) -> str:
-    events, suggestions = store.reset_feedback_journal()
-    return (
-        f"Журнал очищен: оценок {events}, предложений {suggestions}. "
-        "Применённые блэклист и настройки на месте."
-    )
 
 
 def describe(kind: str, payload: dict) -> str:
@@ -564,7 +555,7 @@ def exclusion_preview(store: SeenStore, scope: str, raw_name: str) -> dict:
 
     name = " ".join(raw_name.split()).lstrip("@") if scope == "channel" else " ".join(raw_name.split())
     if scope not in EXCLUDE_SCOPES or len(name) < 2:
-        return {"ok": False, "text": f"Формат: /exclude_{scope} имя (не короче двух символов)."}
+        return {"ok": False, "text": f"Формат: /filters {scope} имя (не короче двух символов)."}
     if scope == "company" and not pattern_allowed(name):
         return {"ok": False, "text": f"«{name}» слишком общее имя для компании, не применяю."}
     pattern = f"{scope}:{name}"
@@ -613,7 +604,7 @@ def apply_exclusion(store: SeenStore, pattern: str) -> str:
         return f"Уже в блэклисте: {pattern}"
     if status != "added":
         return "Имя слишком короткое, не применено."
-    return f"Применено: {pattern}. Отмена: /blacklist remove {pattern}"
+    return f"Применено: {pattern}. Отмена: /filters blacklist remove {pattern}"
 
 
 def grade_misses(store: SeenStore, *, now: datetime | None = None) -> str:

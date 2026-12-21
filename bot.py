@@ -7,7 +7,7 @@ import logging
 import sys
 import time
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from html import escape
 
 from aiogram import Bot, Dispatcher, F
@@ -22,7 +22,6 @@ from aiogram.types import (
     BotCommand,
     BotCommandScopeAllPrivateChats,
     BotCommandScopeDefault,
-    BufferedInputFile,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
@@ -37,11 +36,7 @@ from vacancy_hunter.core import (
     chunk_messages,
     digest_by_name,
     digest_moment,
-    download_note,
-    export_csv,
     is_empty_digest,
-    latest_digest,
-    newest_digest,
     run_search,
 )
 from vacancy_hunter.database import (
@@ -67,23 +62,22 @@ from vacancy_hunter.feedback import (
     assign_reasons,
     decline_suggestion,
     exclusion_preview,
-    grade_misses,
-    feedback_history,
-    feedback_report,
-    overrides_report,
-    pending_views,
     record_verdict,
-    reset_journal,
-    reset_override,
     settings_command,
     undo_event,
     undo_latest_junk,
 )
-from vacancy_hunter.filter_audit import filter_audit
+from vacancy_hunter.panels import (
+    TabReply,
+    channel_dispatch,
+    channels_reply,
+    filters_reply,
+    stats_reply,
+    tab_dispatch,
+)
 from vacancy_hunter.reason_feedback import (
     accept_reason_suggestion,
     decline_reason_suggestion,
-    reason_rules_command,
     reason_views,
     refresh_reason_suggestions,
 )
@@ -97,21 +91,18 @@ from vacancy_hunter.restart_requests import (
     read_notice,
     request_restart,
     status_text,
+    supervisor_line,
 )
 from vacancy_hunter.health import build_health_report
-from vacancy_hunter.letter import compose_letter
-from vacancy_hunter.report import DOWNLOAD_PREFIX, FAVORITE_PREFIX, LABEL_PREFIX, relevance_label
+from vacancy_hunter.keyboard_layout import split_text
+from vacancy_hunter.report import DOWNLOAD_PREFIX, FAVORITE_PREFIX, LABEL_PREFIX, rating_rows, relevance_label
 from vacancy_hunter.selection_marks import MARK_PREFIX, handle_mark
-from vacancy_hunter.weekly_report import weekly_rejections_text
 
 logger = logging.getLogger(__name__)
 
 STARTED_AT = time.monotonic()
 NEUTRAL_TEXT = "Это частный бот."
 OWNER_ONLY_TEXT = "Команда доступна только владельцу."
-HISTORY_LIMIT = 10
-EXPORT_DEFAULT_DAYS = 30
-EXPORT_MAX_DAYS = 3650
 LABEL_CODES = {"r": ("relevant", "Отмечено: релевантно"), "j": ("junk", "Отмечено: мусор")}
 REASON_PREFIX = "rsn:"
 # Выбор нескольких причин: rs2:t:<маска>:<код>:<карточка>, rs2:ok:<маска>:<карточка>, rs2:u:<карточка>.
@@ -121,95 +112,51 @@ REASON_SUGGEST_PREFIX = "rsg:"
 REASON_ORDER = ("g", "e", "r", "c", "x", "f", "s", "t", "d", "v", "h", "n")
 REASON_BUTTONS = {
     "g": "🎓 Не тот грейд",
-    "e": "📉 Недостаточно опыта",
+    "e": "📉 Мало опыта",
     "r": "🏠 Не удалёнка",
-    "c": "🏢 Спам-компания/канал",
-    "x": "⚠️ Подозрительная вакансия",
-    "f": "🚫 Нежелательная сфера",
-    "s": "💸 Низкая зарплата",
+    "c": "🏢 Спам-компания",
+    "x": "⚠️ Подозрительно",
+    "f": "🚫 Не та сфера",
+    "s": "💸 Низкая ЗП",
     "t": "🧰 Не мой стек",
-    "d": "🔁 Дубль/уже видел",
+    "d": "🔁 Дубль",
     "v": "📰 Не вакансия",
-    "h": "🏫 Требуется высшее образование",
+    "h": "🏫 Нужно высшее",
     "n": "🤐 Без причины",
 }
-REASON_GROUPS = (
-    ("Уровень и опыт", (("g", "e"),)),
-    ("Формат работы", (("r",),)),
-    ("Компания", (("c",), ("x", "f"))),
-    ("Остальные", (("s", "t"), ("d", "v"), ("h",), ("n",))),
-)
+# Ряды кнопок без заголовков групп. Пара — только если обе подписи помещаются в половину ширины облачка
+# (проверяет keyboard_layout.check_rows); остальные причины идут одиночными рядами.
+REASON_LAYOUT = (("g", "e"), ("r", "f"), ("s", "d"), ("t", "v"), ("h", "n"), ("c",), ("x",))
 SUGGEST_PREFIX = "sg:"
 UNDO_PREFIX = "fbu:"
-RESET_PREFIX = "fbx:"
-HISTORY_DEFAULT = 10
-HISTORY_MAX = 30
+STALE_PREFIXES = ("fbx:",)
+STALE_TEXT = "Кнопка устарела, откройте /filters или /stats."
 
 COMMANDS = (
     BotCommand(command="search", description="Запустить поиск вакансий"),
-    BotCommand(command="download", description="Скачать последний непустой дайджест"),
-    BotCommand(command="history", description="Последние 10 прогонов"),
     BotCommand(command="saved", description="Избранные вакансии"),
-    BotCommand(command="export", description="CSV со всеми вакансиями за период"),
-    BotCommand(command="parked", description="Вакансии на парковке"),
-    BotCommand(command="parked_clear", description="Очистить парковку"),
-    BotCommand(command="blacklist", description="Блэклист: add, remove, list"),
-    BotCommand(command="exclude_company", description="Исключить компанию (с предпросмотром)"),
-    BotCommand(command="exclude_channel", description="Исключить канал (с предпросмотром)"),
-    BotCommand(command="rejections", description="Причины отказов за 7 дней"),
-    BotCommand(command="grade_misses", description="Отметки «не тот грейд», которые фильтр пропускает"),
-    BotCommand(command="feedback", description="Сводка оценок за 30 дней"),
-    BotCommand(command="filter_audit", description="Точность и уникальные совпадения слов"),
-    BotCommand(command="feedback_history", description="Последние оценки"),
-    BotCommand(command="suggestions", description="Предложения по фильтрам"),
-    BotCommand(command="reason_rules", description="Правила из причин «мусора»"),
-    BotCommand(command="overrides", description="Подмены настроек из оценок"),
-    BotCommand(command="override_reset", description="Откатить подмену настройки"),
-    BotCommand(command="settings", description="Настройки фильтра: порог лет для Senior"),
-    BotCommand(command="feedback_reset", description="Очистить журнал оценок"),
-    BotCommand(command="letter", description="Сопроводительное письмо к вакансии"),
+    BotCommand(command="stats", description="Статистика: прогоны, оценки, отказы, аудит"),
+    BotCommand(command="filters", description="Фильтры и обучение: предложения, правила, блэклист, парковка"),
+    BotCommand(command="channels", description="Каналы поиска: список, добавить, отключить"),
+    BotCommand(command="health", description="Самодиагностика системы и супервизора"),
+    BotCommand(command="restart", description="Перезапуск и статус ботов"),
     BotCommand(command="help", description="Справка по командам"),
-    BotCommand(command="health", description="Самодиагностика системы"),
-    BotCommand(command="restart", description="Перезапуск и статус ботов вакансий и заказов"),
-    BotCommand(command="stats", description="Статистика поиска"),
-    BotCommand(command="add_channel", description="Добавить канал поиска"),
-    BotCommand(command="remove_channel", description="Удалить канал из поиска"),
-    BotCommand(command="list_channels", description="Показать список каналов"),
 )
 
 HELP_TEXT = (
     "Команды:\n"
     "/search — запустить поиск вакансий\n"
-    "/download — скачать последний непустой дайджест\n"
-    "/history — последние 10 прогонов, тап открывает топ-3 и файл\n"
     "/saved — избранные вакансии\n"
-    "/export [дней] — CSV со всеми вакансиями за период, по умолчанию 30 дней\n"
-    "/parked — вакансии на парковке по убыванию скора\n"
-    "/parked_clear — очистить парковку\n"
-    "/blacklist add|remove паттерн, /blacklist list — блэклист компаний и каналов\n"
-    "/exclude_company имя — исключить только компанию, сначала покажет, что отсеется\n"
-    "/exclude_channel имя — исключить только канал, сначала покажет, что отсеется\n"
-    "/rejections — причины отказов за 7 дней (по понедельникам приходит сам)\n"
-    "/grade_misses — карточки с «🎓 Не тот грейд», которые фильтр уровня пропускает\n"
-    "/feedback — сводка оценок за 30 дней\n"
-    "/filter_audit [слово] — точность слов и уникальные совпадения\n"
-    "/feedback_history [N] — последние оценки, N от 1 до 30\n"
-    "/suggestions — предложения по фильтрам, применяются только после подтверждения\n"
-    "/reason_rules — правила из причин «мусора»; /reason_rules remove N — убрать правило\n"
-    "/overrides — подмены настроек, принятые из предложений\n"
-    "/override_reset КЛЮЧ — вернуть MIN_SALARY_RUB, PENALTY_SENIOR, EXCLUDED_GRADES_EXTRA или SENIOR_MIN_YEARS к config.py\n"
-    "/settings — настройки фильтра; /settings senior_years N — с какого опыта в годах вакансия считается Senior\n"
-    "/feedback_reset — очистить журнал и непринятые предложения\n"
-    "/letter — список вакансий последнего дайджеста; /letter номер или ссылка — письмо\n"
+    "/stats — статистика: прогоны, оценки, отказы, аудит (вкладки внутри сообщения)\n"
+    "/filters — предложения, правила, блэклист, парковка (вкладки внутри сообщения)\n"
+    "/filters company имя | channel имя — исключить компанию или канал, сначала покажет, что отсеется\n"
+    "/filters blacklist add|remove текст — блэклист; /filters senior N — порог лет для Senior\n"
+    "/channels — каналы поиска; /channels add имя [имя …] — добавить\n"
+    "/health — самодиагностика системы и супервизора\n"
+    "/restart — перезапуск бота вакансий, бота заказов или обоих, и «📟 Статус»\n"
     "/help — эта справка\n"
-    "/health — самодиагностика системы\n"
-    "/restart — кнопки перезапуска бота вакансий, бота заказов или обоих (выполняет сторож) и «Статус» обоих ботов\n"
-    "/stats — статистика поиска по базе\n"
-    "/add_channel имя [имя ...] — добавить один или несколько каналов через пробел\n"
-    "/remove_channel имя — удалить канал из поиска\n"
-    "/list_channels — показать список каналов и находки за 7 дней\n"
     "\n"
-    "Под карточкой: ⭐ — в избранное, 👍 Релевантно, 👎 Мусор.\n"
+    "Под карточкой: 👍 Релевантно, 👎 Мусор, ⭐ В избранное.\n"
     "После 👎 можно отметить несколько причин и нажать «Готово». Причины только записываются: "
     "после 3 отметок одной причины бот предложит правило, фильтр меняется только после «✅ Применить»."
 )
@@ -261,20 +208,6 @@ async def help_command(message: Message) -> None:
         await message.answer(NEUTRAL_TEXT)
         return
     await message.answer(HELP_TEXT)
-
-
-@dispatcher.message(Command("download"))
-async def download_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    path = await asyncio.to_thread(latest_digest)
-    if path is None:
-        await message.answer("Дайджестов с вакансиями пока нет.")
-        return
-    note = download_note(path, await asyncio.to_thread(newest_digest))
-    if note:
-        await message.answer(note)
-    await message.answer_document(FSInputFile(path))
 
 
 @dispatcher.message(Command("search"))
@@ -414,50 +347,6 @@ def label_reply(payload: str, store: SeenStore | None = None) -> str:
     return reply
 
 
-@dispatcher.message(Command("history"))
-async def history_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    text, keyboard = await asyncio.to_thread(history_view)
-    await message.answer(text, reply_markup=keyboard)
-
-
-def history_view(store: SeenStore | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
-    store = store or SeenStore()
-    runs = store.recent_runs(HISTORY_LIMIT)
-    if not runs:
-        return "История прогонов пуста.", None
-    lines = [f"Последние прогоны ({len(runs)}):"]
-    buttons = []
-    for run in runs:
-        when = _run_time(run)
-        if run["finished_at"] is None and run["digest_file"] is None:
-            lines.append(f"• {when} — не завершён")
-            continue
-        lines.append(
-            f"• {when} — собрано {run['collected_total']}, прошло {run['passed']}, новых {run['new_count']}"
-        )
-        if run["digest_file"]:
-            mark = "📄" if run["new_count"] else "▫️"
-            buttons.append(
-                [
-                    InlineKeyboardButton(
-                        text=f"{mark} {when} · новых {run['new_count']}",
-                        callback_data=f"{DOWNLOAD_PREFIX}{run['digest_file']}",
-                    )
-                ]
-            )
-    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
-    return "\n".join(lines), keyboard
-
-
-def _run_time(run: dict) -> str:
-    moment = digest_moment(run["digest_file"] or "")
-    if moment is None:
-        moment = datetime.fromisoformat(run["started_at"]).astimezone()
-    return f"{moment:%d.%m %H:%M}"
-
-
 @dispatcher.message(Command("saved"))
 async def saved_command(message: Message) -> None:
     if await _deny(message):
@@ -484,67 +373,30 @@ def saved_messages(store: SeenStore | None = None) -> list[str]:
     return chunk_messages(blocks)
 
 
-@dispatcher.message(Command("export"))
-async def export_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    days = export_days(_command_argument(message.text))
-    if days is None:
-        await message.answer(f"Укажите число дней от 1 до {EXPORT_MAX_DAYS}: /export 30")
-        return
-    payload = await asyncio.to_thread(export_csv, SeenStore(), days)
-    name = f"vacancies_{datetime.now():%Y-%m-%d}_{days}d.csv"
-    await message.answer_document(BufferedInputFile(payload, filename=name), caption=f"Вакансии за {days} дн.")
-
-
-def export_days(argument: str) -> int | None:
-    if not argument:
-        return EXPORT_DEFAULT_DAYS
-    if not argument.isdigit():
-        return None
-    days = int(argument)
-    return days if 1 <= days <= EXPORT_MAX_DAYS else None
-
-
-@dispatcher.message(Command("add_channel"))
-async def add_channel_command(message: Message) -> None:
+@dispatcher.message(Command("channels"))
+async def channels_command(message: Message) -> None:
     if await _deny(message):
         return
     argument = _command_argument(message.text)
-    if not argument:
-        await message.answer("Укажите имена: /add_channel канал1 канал2")
-        return
-    text = await asyncio.to_thread(format_add_channels_report, argument.split())
-    await message.answer(text)
+    notice = ""
+    if argument.split(maxsplit=1)[:1] == ["add"]:
+        names = argument.split()[1:]
+        if names:
+            notice = await asyncio.to_thread(format_add_channels_report, names)
+        else:
+            notice = "Укажите имена: /channels add канал1 канал2"
+    reply = await asyncio.to_thread(channels_reply, SeenStore(), datetime.now(timezone.utc), notice=notice)
+    await message.answer(reply.text or "", reply_markup=reply.markup)
 
 
-@dispatcher.message(Command("remove_channel"))
-async def remove_channel_command(message: Message) -> None:
-    if await _deny(message):
+@dispatcher.callback_query(F.data.startswith("chn:"))
+async def channel_card(query: CallbackQuery) -> None:
+    if not _is_owner_query(query) or query.message is None:
+        await query.answer("Доступно только владельцу.", show_alert=True)
         return
-    argument = _command_argument(message.text)
-    if not argument:
-        await message.answer("Укажите имя: /remove_channel имя_канала")
-        return
-    status = SeenStore().deactivate_channel(argument)
-    if status == "invalid":
-        await message.answer("Имя канала не прошло проверку.")
-        return
-    if status == "missing":
-        await message.answer("Такого канала в базе нет.")
-        return
-    if status == "inactive":
-        await message.answer("Канал уже отключён.")
-        return
-    await message.answer(f"Канал {normalize_channel(argument)} отключён.")
-
-
-@dispatcher.message(Command("list_channels"))
-async def list_channels_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    text = await asyncio.to_thread(_channel_list_text)
-    await message.answer(text)
+    reply = await asyncio.to_thread(channel_dispatch, SeenStore(), query.data or "", now=datetime.now(timezone.utc))
+    await query.answer(reply.toast or None)
+    await _apply_tab_reply(query, reply)
 
 
 def format_add_channels_report(raw_tokens: list[str], store: SeenStore | None = None) -> str:
@@ -579,19 +431,6 @@ def _command_argument(text: str | None) -> str:
     return parts[1].strip()
 
 
-def _channel_list_text() -> str:
-    from datetime import datetime, timedelta, timezone
-
-    since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-    rows = SeenStore().list_active_with_recent_counts(since)
-    if not rows:
-        return "Активных каналов нет."
-    lines = ["Активные каналы, находки за 7 дней:"]
-    for name, count in rows:
-        lines.append(f"• {name} — {count}")
-    return "\n".join(lines)
-
-
 @dispatcher.callback_query(F.data.startswith(REASON_PREFIX))
 async def reason_card(query: CallbackQuery) -> None:
     if not _is_owner_query(query):
@@ -616,20 +455,6 @@ def reason_reply(payload: str, store: SeenStore | None = None) -> tuple[str, Inl
     return text, card_actions_keyboard(prefix)
 
 
-def reason_keyboard(prefix: str) -> InlineKeyboardMarkup:
-    def button(text: str, code: str) -> InlineKeyboardButton:
-        return InlineKeyboardButton(text=text, callback_data=f"{REASON_PREFIX}{code}:{prefix}")
-
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [button("🏢 Спам-компания/канал", "c")],
-            [button("💸 Низкая зарплата", "s"), button("🎓 Не тот грейд", "g")],
-            [button("🧰 Не мой стек", "t"), button("🔁 Дубль/уже видел", "d")],
-            [button("🤐 Без причины", "n"), button("↩️ Отменить оценку", "u")],
-        ]
-    )
-
-
 def reason_mask(codes) -> int:
     return sum(1 << REASON_ORDER.index(code) for code in set(codes) if code in REASON_ORDER)
 
@@ -639,7 +464,7 @@ def mask_codes(mask: int) -> list[str]:
 
 
 def multi_reason_keyboard(prefix: str, mask: int) -> InlineKeyboardMarkup:
-    """Reasons grouped by meaning; a tap toggles ✅, «Готово» saves all selected."""
+    """Reasons in fixed rows; a tap toggles ✅, «Готово» saves all selected."""
     selected = set(mask_codes(mask))
 
     def button(code: str) -> InlineKeyboardButton:
@@ -648,10 +473,7 @@ def multi_reason_keyboard(prefix: str, mask: int) -> InlineKeyboardMarkup:
             text = "✅ " + text.split(" ", 1)[1]
         return InlineKeyboardButton(text=text, callback_data=f"{MULTI_REASON_PREFIX}t:{mask:x}:{code}:{prefix}")
 
-    rows: list[list[InlineKeyboardButton]] = []
-    for title, lines in REASON_GROUPS:
-        rows.append([InlineKeyboardButton(text=f"— {title} —", callback_data=f"{MULTI_REASON_PREFIX}i")])
-        rows.extend([button(code) for code in line] for line in lines)
+    rows: list[list[InlineKeyboardButton]] = [[button(code) for code in line] for line in REASON_LAYOUT]
     done = f"✔️ Готово ({len(selected)})" if selected else "✔️ Готово"
     rows.append([InlineKeyboardButton(text=done, callback_data=f"{MULTI_REASON_PREFIX}ok:{mask:x}:{prefix}")])
     rows.append([InlineKeyboardButton(text="↩️ Отменить оценку", callback_data=f"{MULTI_REASON_PREFIX}u:{prefix}")])
@@ -743,14 +565,6 @@ async def reason_suggestion_card(query: CallbackQuery) -> None:
             logger.info("Сообщение предложения не обновилось")
 
 
-@dispatcher.message(Command("reason_rules"))
-async def reason_rules_handler(message: Message) -> None:
-    if await _deny(message):
-        return
-    text = await asyncio.to_thread(reason_rules_command, SeenStore(), _command_argument(message.text))
-    await message.answer(text)
-
-
 def restart_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -807,54 +621,8 @@ async def announce_restart(bot: Bot, chat_id: str, data_dir: Path) -> bool:
 
 def card_actions_keyboard(prefix: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="⭐", callback_data=f"{FAVORITE_PREFIX}{prefix}"),
-                InlineKeyboardButton(text="👍 Релевантно", callback_data=f"{LABEL_PREFIX}r:{prefix}"),
-                InlineKeyboardButton(text="👎 Мусор", callback_data=f"{LABEL_PREFIX}j:{prefix}"),
-            ]
-        ]
+        inline_keyboard=[[InlineKeyboardButton(**button) for button in row] for row in rating_rows(prefix)]
     )
-
-
-@dispatcher.message(Command("feedback"))
-async def feedback_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    await message.answer(await asyncio.to_thread(feedback_report, SeenStore()))
-
-
-@dispatcher.message(Command("filter_audit"))
-async def filter_audit_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    text = await asyncio.to_thread(filter_audit, default_db_path(), _command_argument(message.text))
-    await message.answer(text, disable_web_page_preview=True)
-
-
-@dispatcher.message(Command("feedback_history"))
-async def feedback_history_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    limit = history_limit(_command_argument(message.text))
-    if limit is None:
-        await message.answer(f"Формат: /feedback_history или /feedback_history N, N от 1 до {HISTORY_MAX}.")
-        return
-    text, active = await asyncio.to_thread(feedback_history, SeenStore(), limit)
-    buttons = [
-        [InlineKeyboardButton(text=f"↩️ Отменить #{item}", callback_data=f"{UNDO_PREFIX}{item}")] for item in active
-    ]
-    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
-    await message.answer(text, reply_markup=keyboard)
-
-
-def history_limit(argument: str) -> int | None:
-    text = argument.strip()
-    if not text:
-        return HISTORY_DEFAULT
-    if text.isdigit() and 1 <= int(text) <= HISTORY_MAX:
-        return int(text)
-    return None
 
 
 @dispatcher.callback_query(F.data.startswith(UNDO_PREFIX))
@@ -868,34 +636,6 @@ async def undo_feedback_card(query: CallbackQuery) -> None:
         return
     text = await asyncio.to_thread(undo_event, SeenStore(), int(raw))
     await query.answer(text)
-
-
-@dispatcher.message(Command("suggestions"))
-async def suggestions_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    views = await asyncio.to_thread(pending_views, SeenStore())
-    reason_items = await asyncio.to_thread(reason_views, SeenStore())
-    if not views and not reason_items:
-        await message.answer("Предложений нет.")
-        return
-    cards = [(view["text"], suggestion_keyboard(view["id"])) for view in views]
-    cards += [(view["text"], reason_suggestion_keyboard(view["id"])) for view in reason_items]
-    for index, (text, keyboard) in enumerate(cards):
-        if index:
-            await asyncio.sleep(SEND_PAUSE_SECONDS)
-        await answer_with_retry(message, text, reply_markup=keyboard)
-
-
-def suggestion_keyboard(suggestion_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="✅ Применить", callback_data=f"{SUGGEST_PREFIX}a:{suggestion_id}"),
-                InlineKeyboardButton(text="❌ Отклонить", callback_data=f"{SUGGEST_PREFIX}d:{suggestion_id}"),
-            ]
-        ]
-    )
 
 
 @dispatcher.callback_query(F.data.startswith(SUGGEST_PREFIX))
@@ -920,59 +660,10 @@ async def suggestion_card(query: CallbackQuery) -> None:
             logger.info("Сообщение предложения не обновилось")
 
 
-@dispatcher.message(Command("overrides"))
-async def overrides_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    await message.answer(await asyncio.to_thread(overrides_report, SeenStore()))
-
-
-@dispatcher.message(Command("override_reset"))
-async def override_reset_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    text = await asyncio.to_thread(reset_override, SeenStore(), _command_argument(message.text))
-    await message.answer(text)
-
-
-@dispatcher.message(Command("settings"))
-async def settings_handler(message: Message) -> None:
-    if await _deny(message):
-        return
-    text = await asyncio.to_thread(settings_command, SeenStore(), _command_argument(message.text))
-    await message.answer(text)
-
-
-@dispatcher.message(Command("feedback_reset"))
-async def feedback_reset_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="✅ Сбросить журнал", callback_data=f"{RESET_PREFIX}yes"),
-                InlineKeyboardButton(text="❌ Не сбрасывать", callback_data=f"{RESET_PREFIX}no"),
-            ]
-        ]
-    )
-    await message.answer(
-        "Сбросить журнал оценок и непринятые предложения? Применённые блэклист и настройки останутся.",
-        reply_markup=keyboard,
-    )
-
-
-@dispatcher.callback_query(F.data.startswith(RESET_PREFIX))
-async def feedback_reset_card(query: CallbackQuery) -> None:
-    if not _is_owner_query(query) or query.message is None:
-        await query.answer("Доступно только владельцу.", show_alert=True)
-        return
-    if (query.data or "")[len(RESET_PREFIX) :] != "yes":
-        await query.answer("Сброс отменён.")
-        await query.message.edit_text("Сброс отменён.")
-        return
-    text = await asyncio.to_thread(reset_journal, SeenStore())
-    await query.answer("Журнал очищен.")
-    await query.message.edit_text(text)
+@dispatcher.callback_query(F.data.startswith(STALE_PREFIXES))
+async def stale_card(query: CallbackQuery) -> None:
+    """Кнопки старых сообщений, у которых больше нет действия (сброс журнала убран)."""
+    await query.answer(STALE_TEXT, show_alert=True)
 
 
 @dispatcher.callback_query(F.data.startswith(MARK_PREFIX))
@@ -998,55 +689,12 @@ async def _edit_markup(query: CallbackQuery, keyboard: InlineKeyboardMarkup) -> 
         logger.info("Клавиатуру карточки не обновил")
 
 
-@dispatcher.message(Command("parked"))
-async def parked_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    for chunk in await asyncio.to_thread(parked_messages):
-        await answer_with_retry(message, chunk, parse_mode="HTML", disable_web_page_preview=True)
-
-
-def parked_messages(store: SeenStore | None = None) -> list[str]:
-    rows = (store or SeenStore()).parked_list()
-    if not rows:
-        return ["Парковка пуста."]
-    blocks = [f"<b>🅿️ Парковка ({len(rows)})</b>"]
-    for row in rows:
-        title = escape(" ".join((row["title"] or "").split()))
-        salary = escape(row["salary"] or "не указана")
-        expires = datetime.fromisoformat(row["expires_at"]).astimezone()
-        blocks.append(
-            f"<b>{title}</b> — {row['score']}\nЗарплата: {salary}\n{escape(row['url'])}\nдо {expires:%d.%m %H:%M}"
-        )
-    return chunk_messages(blocks)
-
-
-@dispatcher.message(Command("parked_clear"))
-async def parked_clear_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    removed = await asyncio.to_thread(lambda: SeenStore().clear_parked())
-    await message.answer(f"Парковка очищена, удалено записей: {removed}.")
-
-
-@dispatcher.message(Command("blacklist"))
-async def blacklist_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    text = await asyncio.to_thread(blacklist_reply, _command_argument(message.text))
-    await message.answer(text)
-
-
 def blacklist_reply(argument: str, store: SeenStore | None = None) -> str:
+    """/filters blacklist add|remove текст."""
     action, _, pattern = argument.partition(" ")
     action = action.lower()
     pattern = pattern.strip()
     store = store or SeenStore()
-    if action == "list":
-        patterns = store.blacklist_patterns()
-        if not patterns:
-            return "Блэклист пуст."
-        return "Блэклист:\n" + "\n".join(f"• {item}" for item in patterns)
     if action == "add" and pattern:
         status = store.blacklist_add(pattern)
         return {
@@ -1057,27 +705,16 @@ def blacklist_reply(argument: str, store: SeenStore | None = None) -> str:
         if store.blacklist_remove(pattern):
             return f"Удалено из блэклиста: {pattern}"
         return f"Такого паттерна нет: {pattern}"
-    return "Формат: /blacklist add паттерн, /blacklist remove паттерн, /blacklist list"
+    return "Формат: /filters blacklist add текст или /filters blacklist remove текст."
 
 
 EXCLUDE_PREFIX = "exc:"
 pending_exclusions: dict[str, str] = {}
 
 
-@dispatcher.message(Command("exclude_company"))
-async def exclude_company_command(message: Message) -> None:
-    await _exclude_preview(message, "company")
-
-
-@dispatcher.message(Command("exclude_channel"))
-async def exclude_channel_command(message: Message) -> None:
-    await _exclude_preview(message, "channel")
-
-
-async def _exclude_preview(message: Message, scope: str) -> None:
-    if await _deny(message):
-        return
-    view = await asyncio.to_thread(exclusion_preview, SeenStore(), scope, _command_argument(message.text))
+async def _exclude_preview(message: Message, scope: str, raw_name: str) -> None:
+    """Предпросмотр исключения компании или канала; применяется только кнопкой «✅ Применить»."""
+    view = await asyncio.to_thread(exclusion_preview, SeenStore(), scope, raw_name)
     if not view["ok"]:
         await message.answer(view["text"])
         return
@@ -1121,81 +758,41 @@ async def exclude_card(query: CallbackQuery) -> None:
             logger.info("Сообщение исключения не обновилось")
 
 
-@dispatcher.message(Command("rejections"))
-async def rejections_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    text = await asyncio.to_thread(weekly_rejections_text, SeenStore())
-    for chunk in line_chunks(text):
-        await answer_with_retry(message, chunk, disable_web_page_preview=True)
-
-
-@dispatcher.message(Command("grade_misses"))
-async def grade_misses_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    text = await asyncio.to_thread(grade_misses, SeenStore())
-    for chunk in line_chunks(text):
-        await answer_with_retry(message, chunk, disable_web_page_preview=True)
-
-
-def line_chunks(text: str, limit: int = 3500) -> list[str]:
-    chunks: list[str] = []
-    current = ""
-    for line in text.splitlines():
-        candidate = f"{current}\n{line}" if current else line
-        if current and len(candidate) > limit:
-            chunks.append(current)
-            current = line[:limit]
-        else:
-            current = candidate[:limit]
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-@dispatcher.message(Command("letter"))
-async def letter_command(message: Message) -> None:
-    if await _deny(message):
-        return
-    text = await asyncio.to_thread(letter_reply, _command_argument(message.text))
-    await message.answer(text, disable_web_page_preview=True)
-
-
-def letter_reply(argument: str, store: SeenStore | None = None, settings=None) -> str:
-    cards = (store or SeenStore()).latest_digest_cards()
-    if not cards:
-        return "В последнем дайджесте с находками нет сохранённых карточек."
-    if not argument:
-        lines = ["Вакансии последнего дайджеста. Письмо: /letter номер или /letter ссылка"]
-        for index, card in enumerate(cards, start=1):
-            title = " ".join((card["title"] or "").split())
-            lines.append(f"{index}. {title} — {card['score']}\n{card['url']}")
-        return "\n".join(lines)
-    card = _pick_card(cards, argument)
-    if card is None:
-        return "Вакансия не найдена в последнем дайджесте. Список: /letter"
-    settings = settings or get_settings()
-    result = compose_letter(card, settings.profile_facts, settings.whitelist_links)
-    if result.text is None:
-        return "Письмо не собрано, гвард нашёл нарушения:\n" + "\n".join(f"• {item}" for item in result.violations)
-    return result.text
-
-
-def _pick_card(cards: list[dict], argument: str) -> dict | None:
-    if argument.isdigit():
-        index = int(argument)
-        return cards[index - 1] if 1 <= index <= len(cards) else None
-    wanted = argument.strip().rstrip("/")
-    return next((card for card in cards if (card["url"] or "").rstrip("/") == wanted), None)
-
-
 @dispatcher.message(Command("stats"))
 async def stats_command(message: Message) -> None:
     if await _deny(message):
         return
-    text = await asyncio.to_thread(_stats_text)
-    await message.answer(text)
+    reply = await asyncio.to_thread(stats_reply, SeenStore(), "runs", datetime.now(timezone.utc))
+    await message.answer(reply.text or "", reply_markup=reply.markup)
+
+
+@dispatcher.message(Command("filters"))
+async def filters_command(message: Message) -> None:
+    if await _deny(message):
+        return
+    word, _, rest = _command_argument(message.text).partition(" ")
+    word = word.casefold()
+    rest = rest.strip()
+    now = datetime.now(timezone.utc)
+    if word in ("company", "channel"):
+        await _exclude_preview(message, word, rest)
+        return
+    if word == "blacklist":
+        text = await asyncio.to_thread(blacklist_reply, rest)
+        await message.answer(text)
+        return
+    if word == "senior":
+        text = await asyncio.to_thread(settings_command, SeenStore(), f"senior_years {rest}".strip())
+        await message.answer(text)
+        return
+    if word:
+        await message.answer(
+            "Формат: /filters company имя, /filters channel имя, /filters blacklist add|remove текст, "
+            "/filters senior N. Без аргументов — вкладки."
+        )
+        return
+    reply = await asyncio.to_thread(filters_reply, SeenStore(), "sugg", now)
+    await message.answer(reply.text or "", reply_markup=reply.markup)
 
 
 @dispatcher.message(Command("health"))
@@ -1203,22 +800,57 @@ async def health_command(message: Message) -> None:
     if await _deny(message):
         return
     await message.answer("Проверяю источники, базу и диск.")
-    report = await asyncio.to_thread(build_health_report, STARTED_AT)
-    await message.answer(report)
+    await message.answer(await asyncio.to_thread(health_text), reply_markup=health_keyboard())
 
 
-def _stats_text() -> str:
-    path = default_db_path()
-    if not path.is_file():
-        return "В базе пока нет вакансий."
-    rows = SeenStore(path).stats_by_source()
-    if not rows:
-        return "В базе пока нет вакансий."
-    lines = ["Статистика поиска"]
-    for source, count, seen_at in rows:
-        stamp = seen_at or "нет даты"
-        lines.append(f"{source}: {count}, последнее обновление {stamp}")
-    return "\n".join(lines)
+def health_text() -> str:
+    report = build_health_report(STARTED_AT)
+    return f"{report}\n{supervisor_line(default_db_path().parent, 'vacancy')}"
+
+
+def health_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить", callback_data="hlt:r")]])
+
+
+@dispatcher.callback_query(F.data == "hlt:r")
+async def health_refresh(query: CallbackQuery) -> None:
+    if not _is_owner_query(query) or query.message is None:
+        await query.answer("Доступно только владельцу.", show_alert=True)
+        return
+    await query.answer("Проверяю.")
+    text = await asyncio.to_thread(health_text)
+    try:
+        await query.message.edit_text(text, reply_markup=health_keyboard())
+    except TelegramBadRequest:
+        logger.info("Самодиагностика не обновилась: состояние прежнее")
+
+
+@dispatcher.callback_query(F.data.startswith("tab:"))
+async def tab_card(query: CallbackQuery) -> None:
+    if not _is_owner_query(query) or query.message is None:
+        await query.answer("Доступно только владельцу.", show_alert=True)
+        return
+    reply = await asyncio.to_thread(tab_dispatch, SeenStore(), query.data or "", now=datetime.now(timezone.utc))
+    await query.answer(reply.toast or None)
+    await _apply_tab_reply(query, reply)
+
+
+async def _apply_tab_reply(query: CallbackQuery, reply: TabReply) -> None:
+    """Меняет текст и кнопки открытой вкладки, потом шлёт отдельные части (остаток текста, файл, сводка)."""
+    message = query.message
+    if message is None:
+        return
+    if reply.text is not None:
+        try:
+            await message.edit_text(reply.text, reply_markup=reply.markup)
+        except TelegramBadRequest:
+            logger.info("Вкладка не обновилась: состояние прежнее")
+    for chunk in reply.extra:
+        for part in split_text(chunk):
+            await answer_with_retry(message, part, disable_web_page_preview=True)
+            await asyncio.sleep(SEND_PAUSE_SECONDS)
+    if reply.document is not None:
+        await message.answer_document(FSInputFile(reply.document))
 
 
 STARTUP_DELAY_SECONDS = 5

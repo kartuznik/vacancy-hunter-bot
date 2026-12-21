@@ -1,9 +1,7 @@
-"""Архив, избранное, метки, экспорт и умный /download на временной SQLite, без сети и .env."""
+"""Архив, избранное, метки, выгрузка JSONL, вкладки прогонов и топ прогона на временной SQLite, без сети и .env."""
 
 from __future__ import annotations
 
-import csv
-import io
 import json
 import os
 import sqlite3
@@ -15,9 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 
-from bot import digest_keyboard, digest_tap_text, export_days, favorite_reply, history_view, label_reply, saved_messages
+from bot import digest_keyboard, digest_tap_text, favorite_reply, label_reply, saved_messages
 from vacancy_hunter import core
 from vacancy_hunter.database import HASH_PREFIX_CHARS, SeenStore, content_hash
+from vacancy_hunter.panels import stats_reply
 from vacancy_hunter.report import build_stats, card_keyboard, render_markdown, telegram_card_messages
 
 CARD = {
@@ -148,7 +147,9 @@ def test_card_messages_put_section_header_into_first_card():
     assert len(messages) == 2
     assert messages[0][0].startswith("<b>🟣 Telegram</b>\n<b>job_python</b>")
     assert "Telegram" not in messages[1][0].split("\n")[0]
-    assert all(markup["inline_keyboard"][0][0]["text"] == "⭐" for _text, markup in messages)
+    for _text, markup in messages:
+        labels = [button["text"] for row in markup["inline_keyboard"] for button in row]
+        assert labels == ["👍 Релевантно", "👎 Мусор", "⭐ В избранное"]
 
 
 def test_repeated_star_reports_already_saved(tmp_path):
@@ -175,22 +176,12 @@ def test_label_is_overwritten_by_second_tap(tmp_path):
     assert rows == [("junk",)]
 
 
-def test_csv_and_jsonl_export_include_snapshot_and_legacy_rows(tmp_path, monkeypatch):
+def test_jsonl_export_includes_snapshot_and_legacy_rows(tmp_path, monkeypatch):
     store = _store(tmp_path)
     store.remember_card(CARD, None)
     store.remember("habr", "https://x/legacy", "Legacy", 33)
     favorite_reply(_prefix(CARD), store)
     label_reply(f"r:{_prefix(CARD)}", store)
-
-    raw = core.export_csv(store, 30)
-    assert raw.startswith("\ufeff".encode("utf-8"))
-    rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
-    assert list(rows[0]) == ["title", "url", "score", "saved", "label", "seen_at", "source"]
-    by_title = {row["title"]: row for row in rows}
-    assert by_title[CARD["title"]]["saved"] == "1"
-    assert by_title[CARD["title"]]["label"] == "relevant"
-    assert by_title["Legacy"]["saved"] == "0"
-    assert by_title["Legacy"]["label"] == ""
 
     monkeypatch.setattr(core, "exports_dir", lambda: tmp_path / "exports")
     path = core.write_export_jsonl(30, store)
@@ -204,22 +195,12 @@ def test_csv_and_jsonl_export_include_snapshot_and_legacy_rows(tmp_path, monkeyp
     assert full["saved"] is True and full["label"] == "relevant" and full["has_card"] is True
     legacy = records["Legacy"]
     assert legacy["has_card"] is False and legacy["description"] is None and legacy["matched_words"] == []
-    assert core.export_csv(store, 30) == raw
-    assert export_days("") == 30 and export_days("7") == 7
-    assert export_days("0") is None and export_days("abc") is None
 
 
-def test_download_picks_last_non_empty_digest_with_note(digests):
+def test_download_tab_gets_last_non_empty_digest(digests):
     found = _digest(digests, "digest_2026-10-16_1200.md", empty=False, mtime=1000)
-    newest = _digest(digests, "digest_2026-10-16_1600.md", empty=True, mtime=2000, new=0)
+    _digest(digests, "digest_2026-10-16_1600.md", empty=True, mtime=2000, new=0)
     assert core.latest_digest() == found
-    assert core.newest_digest() == newest
-    note = core.download_note(found, newest)
-    assert note is not None
-    assert note.startswith("Последний прогон в ")
-    assert "16:00" in note
-    assert note.endswith("был пустой, вот находки от 16.10 12:00")
-    assert core.download_note(found, found) is None
 
 
 def test_download_has_nothing_when_all_digests_empty(digests):
@@ -237,8 +218,9 @@ def test_callback_digest_name_rejects_foreign_paths(digests, tmp_path):
 
 def test_callback_data_fits_telegram_limit():
     long_url = "https://t.me/" + "a" * 500
-    for button in card_keyboard({**CARD, "url": long_url})["inline_keyboard"][0]:
-        assert len(button["callback_data"].encode("utf-8")) <= 64
+    for row in card_keyboard({**CARD, "url": long_url})["inline_keyboard"]:
+        for button in row:
+            assert len(button["callback_data"].encode("utf-8")) <= 64
     keyboard = digest_keyboard("digest_2026-10-16_1200_12.md")
     assert len(keyboard.inline_keyboard[0][0].callback_data.encode("utf-8")) <= 64
 
@@ -253,13 +235,13 @@ def test_backfill_from_digests_is_idempotent_and_feeds_history(tmp_path, digests
     assert [run["digest_file"] for run in runs] == ["digest_2026-10-16_1200.md", "digest_2026-10-07.md"]
     assert runs[0]["collected_total"] == 5 and runs[0]["passed"] == 1 and runs[0]["new_count"] == 1
     assert runs[1]["started_at"].startswith("2026-10-07T00:00:00")
-    text, keyboard = history_view(store)
-    assert "16.10 12:00 — собрано 5, прошло 1, новых 1" in text
-    assert "07.10 00:00 — собрано 5, прошло 1, новых 0" in text
-    assert [row[0].callback_data for row in keyboard.inline_keyboard] == [
-        "dl:digest_2026-10-16_1200.md",
-        "dl:digest_2026-10-07.md",
+    reply = stats_reply(store, "runs", datetime(2026, 10, 17, tzinfo=timezone.utc))
+    assert "16.10 12:00 — собрано 5, прошло 1, новых 1" in reply.text
+    assert "07.10 00:00 — собрано 5, прошло 1, новых 0" in reply.text
+    digest_buttons = [
+        row[0].callback_data for row in reply.markup.inline_keyboard if row[0].callback_data.startswith("dl:digest")
     ]
+    assert digest_buttons == ["dl:digest_2026-10-16_1200.md", "dl:digest_2026-10-07.md"]
 
 
 def test_backfill_skipped_when_runs_exist(tmp_path, digests):

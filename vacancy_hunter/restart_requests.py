@@ -145,6 +145,22 @@ def _running_line(key: str, self_key: str, info: dict, heartbeat: dict | None, n
     return "нет данных"
 
 
+def supervisor_line(data_dir: Path, key: str) -> str:
+    """Строка для /health: есть ли у бота обёртка-супервизор по последней проверке сторожа."""
+    status = _read(data_dir / STATUS_FILE) or {}
+    bots = status.get("bots") if isinstance(status.get("bots"), dict) else {}
+    info = bots.get(key) if isinstance(bots.get(key), dict) else {}
+    if not info:
+        return "⚠️ Супервизор — нет данных: сторож ещё не записал статус."
+    if not info.get("running"):
+        return "⚠️ Супервизор — бот не работает по последней проверке сторожа."
+    if info.get("supervised") is True:
+        return "✅ Супервизор — работает."
+    if info.get("supervised") is False:
+        return "⚠️ Супервизор — нет: если бот упадёт, его поднимет только сторож (до 5 минут)."
+    return "⚠️ Супервизор — нет данных о состоянии."
+
+
 def status_text(data_dir: Path, self_key: str, *, now: datetime | None = None) -> str:
     """Both bots: running, start time (МСК), commit, the watchdog's last restart and its reason."""
     moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -159,6 +175,8 @@ def status_text(data_dir: Path, self_key: str, *, now: datetime | None = None) -
         lines.append(f"{BOT_NAMES[key]}: {_running_line(key, self_key, info, heartbeat, moment)}")
         started = _ts(info.get("started_at"))
         lines.append(f"• запущен: {_msk(started)} МСК" if started else "• время запуска: нет данных")
+        if info.get("running") and info.get("supervised") is False:
+            lines.append("• ⚠️ работает без супервизора: если бот упадёт, его поднимет только сторож (до 5 минут)")
         commit = info.get("commit") if isinstance(info.get("commit"), dict) else None
         if commit and commit.get("hash"):
             text = f"• коммит: {commit['hash']}"

@@ -161,27 +161,6 @@ PASS_SCORE = 25
 PARK_FLOOR = 10
 PARK_DAYS = 7
 
-# Заглушки профиля для /letter. Реальные значения задаются в .env:
-# PROFILE_YEARS, PROFILE_STACK, PROFILE_LINKS и WHITELIST_LINKS (через запятую).
-PROFILE_FACTS: dict[str, object] = {
-    "years": "N лет",
-    "stack": "Python",
-    "links": (),
-}
-WHITELIST_LINKS: tuple[str, ...] = ("https://github.com/kartuznik",)
-
-LETTER_TEMPLATE = (
-    "Здравствуйте!\n"
-    "\n"
-    "Меня заинтересовала вакансия «{title}» в {company}.\n"
-    "Опыт разработки на Python: {years}.\n"
-    "Стек: {stack}.\n"
-    "{links}"
-    "\n"
-    "Буду рад обсудить детали."
-)
-LETTER_COMPANY_FALLBACK = "вашей компании"
-
 ROLE_MARKERS: tuple[str, ...] = (
     "разработчик",
     "developer",
@@ -229,8 +208,6 @@ class Settings:
     hh_queries: tuple[str, ...]
     tg_channels: tuple[str, ...]
     habr_rss: str
-    profile_facts: dict
-    whitelist_links: tuple[str, ...]
 
 
 def get_settings() -> Settings:
@@ -241,14 +218,4 @@ def get_settings() -> Settings:
         hh_queries=_split_list(os.environ.get("HH_QUERIES", "")),
         tg_channels=_split_list(os.environ.get("TG_CHANNELS", "")),
         habr_rss=os.environ.get("HABR_RSS", "").strip(),
-        profile_facts=_profile_facts(),
-        whitelist_links=_split_list(os.environ.get("WHITELIST_LINKS", "")) or WHITELIST_LINKS,
     )
-
-
-def _profile_facts() -> dict:
-    return {
-        "years": os.environ.get("PROFILE_YEARS", "").strip() or PROFILE_FACTS["years"],
-        "stack": os.environ.get("PROFILE_STACK", "").strip() or PROFILE_FACTS["stack"],
-        "links": _split_list(os.environ.get("PROFILE_LINKS", "")) or tuple(PROFILE_FACTS["links"]),
-    }

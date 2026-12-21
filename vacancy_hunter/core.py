@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import csv
-import io
 import json
 import logging
 import re
@@ -55,7 +53,6 @@ logger = logging.getLogger(__name__)
 TOP_N = 10
 TELEGRAM_LIMIT = 3500
 SEND_PAUSE_SECONDS = 1.0
-EXPORT_FIELDS = ("title", "url", "score", "saved", "label", "seen_at", "source")
 DIGEST_NAME = re.compile(r"^digest_[0-9_-]+\.md$")
 SUMMARY_SOURCES = (("HH.ru", "hh"), ("Habr", "habr"), ("Telegram", "telegram"), ("RVC", "rvc"))
 MAX_RETRY_WAIT_SECONDS = 60
@@ -124,11 +121,6 @@ def latest_digest() -> Path | None:
     return None
 
 
-def newest_digest() -> Path | None:
-    files = _digest_files()
-    return files[-1] if files else None
-
-
 def digest_by_name(name: str) -> Path | None:
     if not DIGEST_NAME.fullmatch(name or ""):
         return None
@@ -145,17 +137,6 @@ def digest_moment(name: str) -> datetime | None:
         return None
     day, hhmm = match.groups()
     return datetime.strptime(f"{day} {hhmm or '0000'}", "%Y-%m-%d %H%M")
-
-
-def download_note(latest: Path, newest: Path | None) -> str | None:
-    if newest is None or newest == latest:
-        return None
-    empty_at = digest_moment(newest.name)
-    found_at = digest_moment(latest.name)
-    if empty_at is None or found_at is None:
-        return None
-    when = f"{empty_at:%H:%M}" if empty_at.date() == datetime.now().date() else f"{empty_at:%d.%m %H:%M}"
-    return f"Последний прогон в {when} был пустой, вот находки от {found_at:%d.%m %H:%M}"
 
 
 def parse_digest_summary(path: Path) -> dict:
@@ -751,7 +732,7 @@ def _suggestion_text(store: SeenStore) -> str:
     text = format_created(store, refresh_suggestions(store))
     created = refresh_reason_suggestions(store)
     if created:
-        lines = [f"Новые предложения из причин «мусора»: {len(created)}. Подтверждение: /suggestions"]
+        lines = [f"Новые предложения из причин «мусора»: {len(created)}. Подтверждение: /filters, вкладка «Предложения»"]
         lines.extend(
             f"• {rule_label(item['kind'], item['term'])}. {forecast_line(item['junk'], item['relevant'])}"
             for item in created
@@ -846,25 +827,6 @@ def exports_dir() -> Path:
 
 def _since(days: int) -> str:
     return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-
-
-def export_csv(store: SeenStore, days: int) -> bytes:
-    buffer = io.StringIO()
-    writer = csv.DictWriter(buffer, fieldnames=EXPORT_FIELDS)
-    writer.writeheader()
-    for row in store.export_rows(_since(days)):
-        writer.writerow(
-            {
-                "title": row["title"],
-                "url": row["url"],
-                "score": row["score"],
-                "saved": 1 if row["saved_at"] else 0,
-                "label": row["label"] or "",
-                "seen_at": row["seen_at"],
-                "source": row["source"],
-            }
-        )
-    return buffer.getvalue().encode("utf-8-sig")
 
 
 def export_records(store: SeenStore, days: int) -> list[dict]:

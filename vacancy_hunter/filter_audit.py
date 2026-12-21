@@ -42,7 +42,7 @@ def word_group(word: str) -> str:
     return _GROUP_OF.get(key, word.casefold())
 
 
-def filter_audit(path: Path, argument: str = "") -> str:
+def filter_audit(path: Path) -> str:
     if not path.is_file():
         return "Пока нет сохранённых карточек."
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -94,29 +94,14 @@ def filter_audit(path: Path, argument: str = "") -> str:
         return f"{group} ({', '.join(names)})" if names and (len(names) > 1 or names[0] != group) else group
 
     groups = sorted(counts, key=lambda w: (-sum(counts[w].values()), w))
-    if argument and not argument.isdecimal():
-        wanted = word_group(argument)
-        term = next((g for g in groups if g.casefold() == wanted.casefold()), None)
-        if term is None:
-            return "Нет такого слова. Список: /filter_audit"
-        titles = unique[term]
-        return "\n".join([f"Только «{label(term)}»: {len(titles)}. Последние до 15:", *titles[:15]])
-
-    page = int(argument) if argument and len(argument) <= 5 else 1
-    pages = (len(groups) + 29) // 30
-    if not 1 <= page <= pages:
-        return f"Страница от 1 до {pages}: /filter_audit 1"
     lines = [
         f"Белый список при отборе • карточек за всё время: {len(rows) - invalid}, оценено: {rated}.",
         f"Без совпадений: {missing}. Повреждённых пропущено: {invalid}.",
         "Слово или группа синонимов: всего · 👍 / 👎 · доля 👍 среди оценок · нашла только эта группа",
         "Синонимы и формы слова считаются одним словом. Последняя активная оценка, ⭐ считается 👍.",
     ]
-    for group in groups[30 * (page - 1) : 30 * page]:
+    for group in groups:
         good, junk = counts[group]["👍"], counts[group]["👎"]
         rate = f"{good / (good + junk):.0%}" if good + junk else "—"
         lines.append(f"{label(group)}: {sum(counts[group].values())} · {good} / {junk} · {rate} · {len(unique[group])}")
-    lines.append(f"Стр. {page}/{pages}. Заголовки: /filter_audit слово")
-    if page < pages:
-        lines.append(f"Далее: /filter_audit {page + 1}")
     return "\n".join(lines)

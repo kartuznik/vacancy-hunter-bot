@@ -89,7 +89,7 @@ def refresh_reason_suggestions(store: SeenStore, *, now: datetime | None = None)
 
 
 def reason_views(store: SeenStore) -> list[dict]:
-    """Pending suggestions with a fresh forecast, for /suggestions and after «Готово»."""
+    """Pending suggestions with a fresh forecast: вкладка «Предложения» и ответ после «Готово»."""
     gates = effective_gates(store)
     patterns = store.blacklist_patterns()
     views = []
@@ -120,7 +120,7 @@ def suggestion_text(kind: str, term: str, payload: dict, marks: int, junk: int, 
                  "Примеры:"]
     elif kind == "company":
         lines = [f"«{reason}»: исключить компанию «{term}».",
-                 "Канал исключается отдельной командой /exclude_channel."]
+                 "Канал исключается отдельно: /filters channel имя (сначала покажет, что отсеется)."]
         examples = [str(item) for item in payload.get("titles", [])][:MAX_EXAMPLES]
     else:
         lines = [f"«{reason}»: добавить «{term}» в список исключений.", "Где встретилось:"]
@@ -143,10 +143,10 @@ def accept_reason_suggestion(store: SeenStore, suggestion_id: int, *, now: datet
         store.set_reason_suggestion_status(suggestion_id, "accepted", stamp)
         if status == "exists":
             return f"Компания «{term}» уже исключена. Предложение закрыто."
-        return f"Применено: компания «{term}» исключена. Отмена: /blacklist remove company:{term}"
+        return f"Применено: компания «{term}» исключена. Отмена: /filters blacklist remove company:{term}"
     store.add_reason_rule(kind, term, suggestion_id, stamp)
     store.set_reason_suggestion_status(suggestion_id, "accepted", stamp)
-    return f"Применено: {rule_label(kind, term)}. Действует со следующего поиска. Список: /reason_rules"
+    return f"Применено: {rule_label(kind, term)}. Действует со следующего поиска. Список: /filters, вкладка «Правила»"
 
 
 def decline_reason_suggestion(store: SeenStore, suggestion_id: int, *, now: datetime | None = None) -> str:
@@ -175,26 +175,18 @@ def rule_label(kind: str, term: str) -> str:
     return f"{kind}: {term}"
 
 
-def reason_rules_command(store: SeenStore, argument: str, *, now: datetime | None = None) -> str:
-    """/reason_rules: list accepted rules; «/reason_rules remove N» removes the N-th one."""
+def remove_reason_rule(store: SeenStore, index: int, *, now: datetime | None = None) -> str:
+    """Убирает N-е правило из списка на вкладке «Правила» (кнопка 🗑 N)."""
     rows = store.reason_rule_rows()
-    parts = argument.split()
-    if parts and parts[0].casefold() == "remove":
-        if len(parts) != 2 or not parts[1].isdigit() or not 1 <= int(parts[1]) <= len(rows):
-            return "Формат: /reason_rules remove N, где N — номер из /reason_rules."
-        row = rows[int(parts[1]) - 1]
-        store.delete_reason_rule(str(row["kind"]), str(row["term"]))
-        if row["suggestion_id"]:
-            store.set_reason_suggestion_status(
-                int(row["suggestion_id"]), "reverted", (now or datetime.now(timezone.utc)).isoformat()
-            )
-        return f"Правило убрано: {rule_label(str(row['kind']), str(row['term']))}."
-    if not rows:
-        return "Правил из причин «мусора» нет."
-    lines = ["Правила из причин «мусора»:"]
-    lines.extend(f"{index}. {rule_label(str(row['kind']), str(row['term']))}" for index, row in enumerate(rows, 1))
-    lines.append("Убрать: /reason_rules remove N")
-    return "\n".join(lines)
+    if not 1 <= index <= len(rows):
+        return "Правило уже не в списке."
+    row = rows[index - 1]
+    store.delete_reason_rule(str(row["kind"]), str(row["term"]))
+    if row["suggestion_id"]:
+        store.set_reason_suggestion_status(
+            int(row["suggestion_id"]), "reverted", (now or datetime.now(timezone.utc)).isoformat()
+        )
+    return f"Правило убрано: {rule_label(str(row['kind']), str(row['term']))}."
 
 
 def apply_to(gates: GateSettings, patterns: list[str], kind: str, term: str) -> tuple[GateSettings, list[str]]:

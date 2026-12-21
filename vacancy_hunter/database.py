@@ -566,26 +566,6 @@ class SeenStore:
             )
             return cursor.rowcount == 1
 
-    def latest_digest_cards(self) -> list[dict]:
-        """Карточки, показанные в последнем прогоне с новыми вакансиями, по убыванию скора."""
-        with self._connect() as connection:
-            run = connection.execute(
-                "SELECT run_id FROM runs WHERE new_count > 0 AND digest_file IS NOT NULL ORDER BY run_id DESC LIMIT 1"
-            ).fetchone()
-            if run is None:
-                return []
-            rows = connection.execute(
-                """
-                SELECT c.title, c.url, c.salary, c.company, c.source, c.channel_name, c.score
-                FROM seen_vacancies AS v
-                JOIN vacancy_cards AS c ON c.content_hash = v.content_hash
-                WHERE v.run_id = ? AND COALESCE(v.is_duplicate, 0) = 0
-                ORDER BY c.score DESC, c.title
-                """,
-                (int(run[0]),),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
     def park(self, items: list[dict], days: int, *, now: datetime | None = None) -> int:
         current = now or datetime.now(timezone.utc)
         expires = current + timedelta(days=days)
@@ -1004,19 +984,6 @@ class SeenStore:
                 return None
             connection.execute("DELETE FROM settings_overrides WHERE key = ?", (key,))
         return dict(row)
-
-    def reset_feedback_journal(self) -> tuple[int, int]:
-        with self._connect() as connection:
-            events = connection.execute("DELETE FROM feedback_events").rowcount
-            suggestions = connection.execute(
-                "DELETE FROM feedback_suggestions WHERE status != 'accepted'"
-            ).rowcount
-            connection.execute("DELETE FROM feedback_event_reasons")
-            # Отклонённые предложения из причин остаются: владелец решил больше их не видеть.
-            suggestions += connection.execute(
-                "DELETE FROM reason_suggestions WHERE status = 'pending'"
-            ).rowcount
-        return events, suggestions
 
     def set_label(self, digest: str, label: str) -> None:
         if label not in LABELS:

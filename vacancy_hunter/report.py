@@ -241,17 +241,20 @@ def telegram_tail_blocks(stats: DigestStats, duplicates: list[dict] | None = Non
     return blocks
 
 
+def rating_rows(prefix: str) -> list[list[dict]]:
+    """Кнопки под карточкой: 2 в ряд, избранное отдельной строкой (узкое облачко не режет подписи)."""
+    return [
+        [
+            {"text": "👍 Релевантно", "callback_data": f"{LABEL_PREFIX}r:{prefix}"},
+            {"text": "👎 Мусор", "callback_data": f"{LABEL_PREFIX}j:{prefix}"},
+        ],
+        [{"text": "⭐ В избранное", "callback_data": f"{FAVORITE_PREFIX}{prefix}"}],
+    ]
+
+
 def card_keyboard(item: dict) -> dict:
     prefix = content_hash(item["source"], item["url"])[:HASH_PREFIX_CHARS]
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "⭐", "callback_data": f"{FAVORITE_PREFIX}{prefix}"},
-                {"text": "👍 Релевантно", "callback_data": f"{LABEL_PREFIX}r:{prefix}"},
-                {"text": "👎 Мусор", "callback_data": f"{LABEL_PREFIX}j:{prefix}"},
-            ]
-        ]
-    }
+    return {"inline_keyboard": rating_rows(prefix)}
 
 
 def _sections(items: list[dict]) -> list[tuple]:
@@ -307,7 +310,7 @@ def _telegram_card(item: dict) -> str:
     age = escape(age_display(item))
     link = escape(item.get("url") or "")
     matches = escape(_matches(item))
-    text = f"{label} <b>{title}</b>\nЗарплата: {salary}\nВозраст: {age}\nСсылка: {link}\n{matches}"
+    text = f"{label} <b>{title}</b>\nЗарплата: {salary} · Возраст: {age}\nСсылка: {link}\n{matches}"
     for warning in _warnings(item):
         text += f"\n⚠️ {escape(warning)}"
     return text

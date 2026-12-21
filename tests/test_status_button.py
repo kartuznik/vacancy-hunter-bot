@@ -59,6 +59,20 @@ def test_status_shows_both_bots(tmp_path):
     assert "• коммит: def5678 (ветка feature/x) — есть правки кода вне коммита" in text
     assert "• последний перезапуск сторожем: не было за последние 3 дня" in text
     assert "Последняя проверка сторожа: 20.12 17:58 МСК." in text
+    assert "без супервизора" not in text
+
+
+def test_status_warns_about_bot_without_supervisor(tmp_path):
+    vacancy, order = tmp_path / "vacancy", tmp_path / "order"
+    _status(vacancy, order)
+    payload = json.loads((vacancy / STATUS_FILE).read_text(encoding="utf-8"))
+    payload["bots"]["vacancy"]["supervised"] = False
+    payload["bots"]["order"]["supervised"] = True
+    (vacancy / STATUS_FILE).write_text(json.dumps(payload), encoding="utf-8")
+    text = status_text(vacancy, "vacancy", now=NOW)
+    vacancy_part, order_part = text.split("Бот заказов:")
+    assert "• ⚠️ работает без супервизора: если бот упадёт, его поднимет только сторож (до 5 минут)" in vacancy_part
+    assert "без супервизора" not in order_part
 
 
 def test_other_bot_with_stale_heartbeat_is_not_running(tmp_path):

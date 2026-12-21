@@ -72,8 +72,8 @@ def test_exclude_command_previews_then_applies_only_on_confirm(tmp_path, monkeyp
     monkeypatch.setattr(bot, "SeenStore", lambda: store)
     monkeypatch.setattr(bot, "_deny", AsyncMock(return_value=False))
     message = AsyncMock()
-    message.text = "/exclude_company Лоция"
-    asyncio.run(bot.exclude_company_command(message))
+    message.text = "/filters company Лоция"
+    asyncio.run(bot.filters_command(message))
     keyboard = message.answer.await_args.kwargs["reply_markup"]
     apply_data = keyboard.inline_keyboard[0][0].callback_data
     assert len(apply_data.encode()) <= 64 and store.blacklist_patterns() == []

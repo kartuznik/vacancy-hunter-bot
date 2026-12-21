@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bot import (
     MULTI_REASON_PREFIX,
     REASON_BUTTONS,
+    REASON_LAYOUT,
     REASON_ORDER,
     card_actions_keyboard,
     mask_codes,
@@ -19,15 +20,16 @@ from bot import (
     reason_mask,
     reason_reply,
 )
+from vacancy_hunter import panels
 from vacancy_hunter.core import evaluate
 from vacancy_hunter.database import SeenStore, content_hash
 from vacancy_hunter.feedback import REASONS, effective_gates, feedback_report
 from vacancy_hunter.reason_feedback import (
     accept_reason_suggestion,
     decline_reason_suggestion,
-    reason_rules_command,
     reason_views,
     refresh_reason_suggestions,
+    remove_reason_rule,
 )
 from vacancy_hunter.reason_rules import (
     EMPTY_RULES,
@@ -109,20 +111,27 @@ def test_new_reasons_exist_and_grouped_in_order():
                        "f": "нежелательная сфера"}.items():
         assert REASONS[code] == name
     rows = _texts(multi_reason_keyboard("a" * HASH_PREFIX_CHARS, 0))
-    assert rows[0] == ["— Уровень и опыт —"]
-    assert rows[1] == ["🎓 Не тот грейд", "📉 Недостаточно опыта"]
-    assert rows[2] == ["— Формат работы —"]
-    assert rows[3] == ["🏠 Не удалёнка"]
-    assert rows[4] == ["— Компания —"]
-    assert rows[5] == ["🏢 Спам-компания/канал"]
-    assert rows[6] == ["⚠️ Подозрительная вакансия", "🚫 Нежелательная сфера"]
-    assert rows[7] == ["— Остальные —"]
-    flat_rest = [text for row in rows[8:-2] for text in row]
-    assert flat_rest == ["💸 Низкая зарплата", "🧰 Не мой стек", "🔁 Дубль/уже видел", "📰 Не вакансия",
-                         "🏫 Требуется высшее образование", "🤐 Без причины"]
-    assert rows[-2] == ["✔️ Готово"]
-    assert rows[-1] == ["↩️ Отменить оценку"]
+    assert rows == [
+        ["🎓 Не тот грейд", "📉 Мало опыта"],
+        ["🏠 Не удалёнка", "🚫 Не та сфера"],
+        ["💸 Низкая ЗП", "🔁 Дубль"],
+        ["🧰 Не мой стек", "📰 Не вакансия"],
+        ["🏫 Нужно высшее", "🤐 Без причины"],
+        ["🏢 Спам-компания"],
+        ["⚠️ Подозрительно"],
+        ["✔️ Готово"],
+        ["↩️ Отменить оценку"],
+    ]
     assert set(REASON_BUTTONS) == set(REASON_ORDER) == set(REASONS)
+
+
+def test_every_reason_row_is_at_most_two_and_fits_width():
+    from vacancy_hunter.keyboard_layout import check_rows
+
+    rows = [[REASON_BUTTONS[code] for code in line] for line in REASON_LAYOUT]
+    assert check_rows(rows) == []
+    assert all(len(line) <= 2 for line in REASON_LAYOUT)
+    assert sorted(code for line in REASON_LAYOUT for code in line) == sorted(REASON_ORDER)
 
 
 def test_callback_data_fits_telegram_limit():
@@ -142,7 +151,7 @@ def test_toggle_marks_and_unmarks():
     mask = reason_mask(["r"])
     text, keyboard, _ = multi_reason_reply(f"t:{mask:x}:h:{prefix}", None)
     flat = [t for row in _texts(keyboard) for t in row]
-    assert "✅ Требуется высшее образование" in flat and "✅ Не удалёнка" in flat
+    assert "✅ Нужно высшее" in flat and "✅ Не удалёнка" in flat
     text, keyboard, _ = multi_reason_reply(f"t:{mask:x}:r:{prefix}", None)
     assert text == "Не удалёнка: снято"
     assert "🏠 Не удалёнка" in [t for row in _texts(keyboard) for t in row]
@@ -226,9 +235,9 @@ def test_proposal_applies_only_after_accept(tmp_path):
     assert evaluate(fresh, [], effective_gates(store))[0] != "reject"
     assert accept_reason_suggestion(store, created[0]["id"], now=NOW).startswith("Применено")
     assert _reject_reason(fresh, store) == "location:релокация"
-    assert "не удалёнка — «релокация»" in reason_rules_command(store, "")
+    assert "не удалёнка — «релокация»" in panels.filters_reply(store, "rules", NOW).text
     assert accept_reason_suggestion(store, created[0]["id"], now=NOW) == "Предложение уже обработано."
-    assert reason_rules_command(store, "remove 1", now=NOW).startswith("Правило убрано")
+    assert remove_reason_rule(store, 1, now=NOW).startswith("Правило убрано")
     assert evaluate(fresh, [], effective_gates(store))[0] != "reject"
 
 
@@ -288,7 +297,7 @@ def test_suspicious_company_proposal_excludes_company_not_channel(tmp_path):
     created = _mark_many(store, ["x"], company="Shady Corp")
     assert [(item["kind"], item["term"]) for item in created] == [("company", "Shady Corp")]
     text = reason_views(store)[0]["text"]
-    assert "исключить компанию «Shady Corp»" in text and "/exclude_channel" in text
+    assert "исключить компанию «Shady Corp»" in text and "/filters channel" in text
     accept_reason_suggestion(store, created[0]["id"], now=NOW)
     assert store.blacklist_patterns() == ["company:Shady Corp"]
 
